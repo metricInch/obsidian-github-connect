@@ -202,7 +202,7 @@ function device(name, login = name) {
   const root = path.join(tmp, name), secrets = new Map([["github-connect-token", "t"]]);
   const opened = [];
   const p = new GitHubConnect({ vault: { adapter: adapter(root) }, secretStorage: { getSecret: (k) => secrets.get(k) ?? null, setSecret: (k, v) => secrets.set(k, v) },
-    workspace: { getActiveViewOfType: () => null, openLinkText: async (x) => opened.push(x) } });
+    workspace: { getActiveViewOfType: () => null, openLinkText: async (x) => opened.push(x), onLayoutReady: (f) => f() } });
   p.s = { login, id: 1, expires: 0, synced: {}, merging: {}, changes: {}, seen: {}, moves: {} };
   p.opened = opened;
   p.base = `http://127.0.0.1:${server.address().port}`;
@@ -630,6 +630,9 @@ try {
   await assert.rejects(B2.p.join({ repo: "team", change: "main", file: "x.md" }), /not a change link/);
   await assert.rejects(B2.p.join({ repo: "team", change: q.change, file: "../x.md" }), /not a change link/);
   await assert.rejects(B2.p.join({ repo: "secret", change: q.change }), /You don't have access to secret/);
+  // an automatic round is running when the link arrives (it brought Obsidian forward): join waits for it
+  B2.p.run("team", true);
+  assert.equal(B2.p.jobs.size, 1);
   const joined = await B2.p.join(q);
   assert.deepEqual(sp.assignees, ["ben"]);
   assert.deepEqual(B2.p.opened, ["team/new.md"]);

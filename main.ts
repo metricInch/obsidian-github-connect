@@ -461,8 +461,11 @@ export default class GitHubConnect extends Plugin {
 
   // A change link was opened: join that change (as an assignee of its pull request), Sync, open the note.
   async join(q: Record<string, string>) {
-    const { repo = "", change: branch = "", file = "" } = q, me = this.s.login;
+    // a link can start Obsidian: wait until it has loaded, and until the login is known
+    await new Promise<void>((r) => this.app.workspace.onLayoutReady(r));
     if (!this.token) throw new Error("sign in first, then open the link again");
+    if (!(await this.whoami())) throw new Error("could not read your GitHub login: check the connection");
+    const { repo = "", change: branch = "", file = "" } = q, me = this.s.login;
     if (!branch.startsWith("change/") || file.split("/").includes("..")) throw new Error("this is not a change link");
     if (!(this.names ??= await this.vaults()).includes(repo)) throw new Error(`You don't have access to ${repo}. Ask an owner.`);
     if (!(await this.app.vault.adapter.exists(`${repo}/.git`))) await this.sync(repo, () => {});
@@ -478,7 +481,11 @@ export default class GitHubConnect extends Plugin {
     if (file && !c.files.includes(file)) c.files.push(file);
     if (file) c.hold = [...new Set([...(c.hold ?? []), file])];
     await this.sync(repo, () => {});
+    if (file && !(await this.app.vault.adapter.exists(`${repo}/${file}`)))
+      throw new Error(`joined "${pr.title}", but ${file} is not in it (renamed or removed?). See it on GitHub: ${pr.html_url}`);
     if (file) await this.app.workspace.openLinkText(`${repo}/${file}`, "", false);
+    new Notice(`Joined "${pr.title}". Your edits go to it while the note is open.`);
+    this.changed(true);
     return c;
   }
 
@@ -567,6 +574,9 @@ export default class GitHubConnect extends Plugin {
     if (this.live?.repo === repo) await this.live.running; // a near-live round finishes first
     await this.tracking[repo]?.catch(() => {}); // so does a tracking commit
     await this.app.workspace.getActiveViewOfType(MarkdownView)?.save(); // the editor's newest text is on disk
+    // Another Sync of this vault is running (an automatic round, often right when a link brings Obsidian forward):
+    // wait for it rather than fail, so joining, Publish and Leave go through. ponytail: 2-minute cap, then give up.
+    for (let i = 0; this.busy.has(repo) && i < 1200; i++) await new Promise((r) => setTimeout(r, 100));
     if (this.busy.has(repo)) throw new Error("already syncing");
     this.busy.add(repo);
     try {
