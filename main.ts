@@ -516,9 +516,11 @@ export default class GitHubConnect extends Plugin {
   }
 
   async statuses(repo: string, c: Change) {
-    const { fs } = this.g, has = (oid: string, filepath: string) => git.readBlob({ fs, dir: repo, oid, filepath }).then(() => true, () => false);
-    return Promise.all(c.files.map(async (f) =>
-      [f, !(await has(c.tip, f)) ? "Deleted" : !(await has(this.s.seen[repo], f)) ? "Added" : "Edited"] as const));
+    const { fs } = this.g, oid = (c: string, filepath: string) => git.readBlob({ fs, dir: repo, oid: c, filepath }).then((b) => b.oid, () => null);
+    return Promise.all(c.files.map(async (f) => {
+      const t = await oid(c.tip, f), m = await oid(this.s.seen[repo], f);
+      return [f, !t ? "Deleted" : !m ? "Added" : t === m ? "Unchanged" : "Edited"] as const;
+    }));
   }
 
   // Write a commit's version of one note into the folder (removed if the commit has none).
@@ -722,6 +724,7 @@ export default class GitHubConnect extends Plugin {
       const blob = (c: string, f: string) => git.readBlob({ fs, dir, oid: c, filepath: f }).then((b) => b.oid, () => null);
       const disk = async (f: string) => (await a.exists(`${repo}/${f}`))
         ? (await git.hashBlob({ object: new Uint8Array(await a.readBinary(`${repo}/${f}`)) })).oid : null;
+      await this.dedupe(repo);
       const holder = new Map<string, Change>(), edits = new Map<Change, string[]>(), loose: string[] = [];
       for (const c of list) for (const f of c.files) holder.set(f, c);
       for (const [f, c] of holder) if (c.tip && (await disk(f)) !== (await blob(c.tip, f))) edits.set(c, [...(edits.get(c) ?? []), f]);
@@ -752,15 +755,44 @@ export default class GitHubConnect extends Plugin {
       for (const c of [...list]) {
         if (!c.base || !c.tip) continue;
         const left: string[] = [];
-        for (const f of c.files) if (c.hold?.includes(f) || (await blob(c.tip, f)) !== (await blob(c.base, f))) left.push(f);
-        c.files = left;
+        for (const f of c.files) if (await this.holds(repo, c, f)) left.push(f);
+        c.files = left; c.hold = c.hold?.filter((f) => left.includes(f));
         if (!left.length && owns(c, me) && !c.pushed && !c.pr) list.splice(list.indexOf(c), 1);
       }
+      // one of yours already on GitHub with nothing left: the round closes it (and its pull request) right away
+      if (list.some((c) => !c.files.length && owns(c, me) && (c.pr || c.pushed))) setTimeout(() => this.run(repo, true), 0);
       await this.save();
       this.changed(true);
       return n;
     } finally {
       this.busy.delete(repo);
+    }
+  }
+
+  // A change holds a note its tip changed from its base, or a shared note it was started for while the note exists.
+  // (A note made and then deleted in it is no change at all, even if it was shared.)
+  async holds(repo: string, c: Change, f: string) {
+    const blob = (oid: string) => git.readBlob({ fs: this.g.fs, dir: repo, oid, filepath: f }).then((b) => b.oid, () => null);
+    const tip = await blob(c.tip);
+    return (!!c.hold?.includes(f) && tip !== null) || tip !== (await blob(c.base));
+  }
+
+  // One note, one change. A note also in a change you share or joined leaves your own draft, whose branch gets the
+  // note's base version back; what is on disk then counts for the shared change.
+  async dedupe(repo: string) {
+    const list = this.s.changes[repo] ?? [], me = this.s.login, fs = this.g.fs, dir = repo;
+    for (const c of [...list]) {
+      if (!c.people?.length && !c.hold?.length && owns(c, me)) continue; // only a shared or joined change wins
+      for (const f of c.files) for (const d of [...list]) {
+        if (d === c || !owns(d, me) || d.people?.length || d.hold?.length || !d.files.includes(f)) continue;
+        d.files = d.files.filter((x) => x !== f);
+        if (d.tip && d.base) {
+          const b = await git.readBlob({ fs, dir, oid: d.base, filepath: f }).then((x) => x.oid, () => null);
+          d.tip = await git.commit({ fs, dir, author: this.author, message: `${f} is in "${c.title ?? c.branch}" now`, parent: [d.tip],
+            tree: await treeWith(fs, dir, d.tip, { [f]: b }), ref: `refs/heads/${d.branch}` });
+        }
+        if (!d.files.length && !d.pr && !d.pushed) list.splice(list.indexOf(d), 1);
+      }
     }
   }
 
@@ -806,6 +838,7 @@ export default class GitHubConnect extends Plugin {
       };
 
       // 1. Edits made here: a note a change holds against that change, any other note against B
+      await this.dedupe(repo);
       const holder = new Map<string, Change>();
       for (const c of list) for (const f of c.files) holder.set(f, c);
       const edits = new Map<string, Change | undefined>(), baseOf = new Map<string, string | null>();
@@ -960,9 +993,8 @@ export default class GitHubConnect extends Plugin {
       for (const c of [...list]) {
         if (!c.base) continue;
         const left: string[] = [];
-        for (const f of c.files)
-          if (c.hold?.includes(f) || (await blob(c.tip, f)) !== (await blob(c.base, f))) left.push(f); else reset.add(f);
-        c.files = left;
+        for (const f of c.files) if (await this.holds(repo, c, f)) left.push(f); else reset.add(f);
+        c.files = left; c.hold = c.hold?.filter((f) => left.includes(f));
         if (left.length || !owns(c, me)) continue;
         list.splice(list.indexOf(c), 1);
         if (!c.pr) continue; // a draft only here just goes
@@ -1164,6 +1196,12 @@ export const pick = (text: string, picks: Pick[]) => {
 
 const hint = (m: string) =>
   /not accessible by integration/i.test(m) ? `${m}: the GitHub app needs the Pull requests permission (an org owner adds it)` : m;
+// "2 edited, 1 deleted": what a change does, for its row
+export const summary = (sts: readonly (readonly [string, string])[]) => {
+  const n = (k: string) => sts.filter(([, s]) => s === k).length;
+  return ([["Edited", "edited"], ["Added", "new"], ["Deleted", "deleted"], ["Unchanged", "shared, no edit yet"]] as const)
+    .filter(([k]) => n(k)).map(([k, w]) => `${n(k)} ${w}`).join(", ");
+};
 const isDraft = (c: Change) => !c.state || c.state === "Draft";
 const owns = (c: Change, login: string) => c.branch.startsWith(`change/${login}/`);
 // worked on together: shared from here, joined by someone, or someone else's you joined. These go out by themselves.
@@ -1439,7 +1477,9 @@ class VaultsView extends ItemView {
         row.style.cssText = "display:flex;align-items:center;gap:6px;padding:1px 0 1px 14px;font-size:var(--font-ui-smaller);line-height:1.5";
         const t = row.createSpan({ text: `↳ ${c.title ?? titleOf(c.files.length ? c.files : ["Your draft"])}` });
         t.style.cssText = "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
-        row.createSpan({ text: `${c.state ?? "Draft"} · ${n}` }).style.color = "var(--text-muted)";
+        const what = summary(await p.statuses(name, c).catch(() => []));
+        if (id !== this.gen) return;
+        row.createSpan({ text: `${c.state ?? "Draft"} · ${what || n}` }).style.color = "var(--text-muted)";
         setTooltip(row, `${c.state ?? "Draft"} · ${n} note${n === 1 ? "" : "s"}${who}` +
           (here ? " · on this device only: not on GitHub or your other devices until you publish" : ""));
         const btn = (text: string, f: () => void) => {

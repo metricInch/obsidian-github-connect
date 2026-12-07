@@ -26,7 +26,7 @@ const out = await build({ entryPoints: ["main.ts"], bundle: true, write: false, 
     b.onResolve({ filter: /^obsidian$/ }, () => ({ path: "obsidian", namespace: "stub" }));
     b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({ contents: stub, loader: "js" }));
   } }] });
-const { autoDue, default: GitHubConnect, vaultlessUrl, dropVault, hunks, parts, pick, merge3, titleOf, changeLink, ruleText, due, smallestEdit, applyText } = await import("data:text/javascript;base64," + Buffer.from(out.outputFiles[0].text).toString("base64"));
+const { autoDue, default: GitHubConnect, vaultlessUrl, dropVault, hunks, parts, pick, merge3, titleOf, changeLink, ruleText, due, smallestEdit, applyText, summary } = await import("data:text/javascript;base64," + Buffer.from(out.outputFiles[0].text).toString("base64"));
 
 function setup(refreshWorks = true) {
   const secrets = new Map();
@@ -659,6 +659,13 @@ try {
   assert.equal(at(joined, "new.md"), "alpha beta\ngamma delta");
   assert.equal(sh(`git -C ${team} log -1 --format=%P ${q.change}`), shared.tip, "on top of Ann's commit");
   assert.match(B2.of("n1.md").branch, /^change\/ben\//);
+  // one note, one change: a note in Ben's own draft and in the change he joined leaves his draft
+  const bd = B2.of("n1.md");
+  bd.files.push("new.md");
+  await B2.p.track("team");
+  assert.deepEqual(bd.files, ["n1.md"], "new.md left his own draft");
+  const show = (ref) => { try { return sh(`git -C ${path.join(B2.root, "team")} show ${ref}:new.md`); } catch { return null; } };
+  assert.equal(show(bd.branch), show(bd.base), "his draft's branch has the note as at its base, so it changes nothing there");
   assert.equal(onServer("team", B2.of("n1.md").branch), false);
   await A2.sync();
   assert.equal(A2.read("new.md"), "alpha beta\ngamma delta\n", "Ann gets it");
@@ -720,6 +727,19 @@ try {
   assert.equal(B2.read("new.md"), tmain("new.md") + "\n");
   await B2.sync();
   assert.equal(B2.of("new.md"), undefined, "not picked up again");
+  // what a change does, for its row
+  assert.equal(summary([["a", "Edited"], ["b", "Deleted"], ["c", "Edited"]]), "2 edited, 1 deleted");
+  assert.equal(summary([["a", "Unchanged"]]), "1 shared, no edit yet");
+  // a shared note made and then deleted is no change at all: tracking drops it, and the round closes its pull request
+  A2.write("tmp.md", "tmp\n"); await A2.p.track("team");
+  A2.p.collaborate("team", "tmp.md"); await A2.sync();
+  const tc = A2.of("tmp.md"), tpr = prs.find((x) => x.head === tc.branch);
+  assert.ok(tpr && onServer("team", tc.branch), "shared: on GitHub with a draft pull request");
+  fs.unlinkSync(A2.f("tmp.md")); await A2.p.track("team");
+  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => { const t = setInterval(() => { if (!A2.p.jobs.size) { clearInterval(t); r(); } }, 50); });
+  assert.equal(tpr.state, "closed", "its pull request closed");
+  assert.equal(A2.list().some((c) => c.branch === tc.branch), false, "and the change is gone from the panel");
   console.log("ok: move notes to a new change, publish part of a draft, collaborate (pushed at once), join by link, commits on top, joined change on a 2nd device, near-live merge + retry + conflict, leave");
 
   // rollout: the ruleset goes on while an old plugin version has an edit committed here that GitHub refused
