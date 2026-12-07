@@ -112,7 +112,6 @@ export default class GitHubConnect extends Plugin {
     this.app.workspace.onLayoutReady(() => this.claudeMd().catch(() => {}));
     // Changes waiting for your approval: now, then every 10 minutes while Obsidian is open.
     this.app.workspace.onLayoutReady(() => this.checkInbox());
-    this.registerInterval(window.setInterval(() => this.checkInbox(), 600_000));
     const fail = (repo: string) => (e: any) => new Notice(`${repo}: ${e.message}`, 15000);
     this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
       const [repo, ...rest] = file.path.split("/"), f = rest.join("/");
@@ -261,6 +260,8 @@ export default class GitHubConnect extends Plugin {
   autoTick() {
     if (!this.token || document.hidden) return;
     const now = Date.now();
+    // changes waiting for your approval: every 30 s while Obsidian is in front (GitHub's search allows 30 a minute)
+    if (now - this.inboxAt >= 30_000) { this.inboxAt = now; this.checkInbox(); }
     for (const repo of Object.keys(this.s.synced)) {
       if (!this.autoOn(repo) || this.s.merging[repo] || (this.live?.repo === repo && this.live.running)) continue;
       const running = this.jobs.has(repo) || this.busy.has(repo);
@@ -376,7 +377,7 @@ export default class GitHubConnect extends Plugin {
       || x.assignees.nodes.some((a: any) => a.login === me));
   }
 
-  inbox: Ask[] = [];
+  inbox: Ask[] = []; inboxAt = 0;
   async checkInbox() {
     if (!this.token) return;
     const q = encodeURIComponent(`is:pr is:open draft:false review-requested:@me org:${OWNER}`);
@@ -1355,6 +1356,7 @@ class VaultsView extends ItemView {
   async onOpen() {
     this.addAction("refresh-cw", "Reload vault list", () => { this.p.names = undefined; this.render(); });
     this.p.listeners.add(this.onChange);
+    this.p.checkInbox(); // opening the panel shows what waits for you now
     this.registerInterval(window.setInterval(() => this.tick(), 1000)); // elapsed seconds while downloading
     this.render();
   }

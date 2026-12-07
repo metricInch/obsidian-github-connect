@@ -107,7 +107,7 @@ Limits of doing this over git:
 - **Online only.** Offline, rounds fail quietly (the status bar says why); the next full Sync catches up.
 
 ### Approver: approve
-1. While Obsidian is open, the plugin checks every 10 minutes for changes that wait for you:
+1. While Obsidian is open, the plugin checks every 30 seconds (and when the panel opens) for changes that wait for you:
    `Vault: 2 changes wait for your approval`. The panel has a **Waiting for your approval** section at the top.
    Outside Obsidian, GitHub's own email and mobile notifications already cover this, at no cost.
 2. Open one. You see the title, the "why", the counts `Added 1 · Edited 2 · Deleted 0`, and each note's diff
