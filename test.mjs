@@ -12,7 +12,7 @@ const stub = `
 export class Plugin { constructor(app) { this.app = app } async loadData() { return {} } async saveData() {} }
 export class PluginSettingTab {} export class Setting {} export class ItemView {}
 export class Notice { constructor(m) { (globalThis.notices ??= []).push(m) } hide() {} }
-export class Modal {} export class ExtraButtonComponent {} export const setTooltip = () => {}; export class Component {} export class MarkdownView {} export class TFile {} export const MarkdownRenderer = {};
+export class Modal { constructor(app) { this.app = app; this.contentEl = { empty() {} } } open() { (globalThis.modals ??= []).push(this) } close() { this.onClose?.() } } export class ExtraButtonComponent {} export const setTooltip = () => {}; export class Component {} export class MarkdownView {} export class TFile {} export const MarkdownRenderer = {};
 export const normalizePath = (x) => x.split("/").filter(Boolean).join("/") || "/";
 // Local git server goes over real HTTP; everything else to the fake GitHub API.
 export async function requestUrl(o) {
@@ -572,6 +572,20 @@ try {
   assert.equal(ivy.read("merged.md"), "merged\n", "main came in without a Sync press");
   assert.equal(await ivy.p.probe("gov"), false);
   console.log("ok: 30-second check: main moved on GitHub, round runs at once");
+
+  // a conflict waiting to be fixed: one conflict window per vault, however often rounds find it; none sync meanwhile
+  globalThis.modals = [];
+  ivy.p.s.merging.gov = { theirs: "", files: ["ivy.md"] };
+  ivy.p.resolve("gov"); ivy.p.resolve("gov"); ivy.p.resolve("gov");
+  assert.equal(modals.length, 1, "no window on top of another");
+  globalThis.document ??= { hidden: false };
+  ivy.p.probed.gov = 0; ivy.p.s.synced.gov = 0; ivy.p.autoTick();
+  assert.equal(ivy.p.jobs.size, 0, "no automatic round while the conflict waits");
+  modals[0].close();
+  ivy.p.resolve("gov");
+  assert.equal(modals.length, 2, "after closing it, Resolve opens it again");
+  modals[1].close(); delete ivy.p.s.merging.gov;
+  console.log("ok: a waiting conflict: one window, no rounds until it is fixed");
 
   // ---- several notes per publish, sharing a change, near-live ----
   const team = bareOf("team");

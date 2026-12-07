@@ -289,7 +289,13 @@ export default class GitHubConnect extends Plugin {
     return moved;
   }
 
-  resolve(repo: string) { new ConflictModal(this, repo, [...(this.s.merging[repo]?.files ?? [])]).open(); }
+  // One conflict window per vault: asking again while it is open does nothing (rounds kept finding the same conflict).
+  resolving = new Set<string>();
+  resolve(repo: string) {
+    if (this.resolving.has(repo)) return;
+    this.resolving.add(repo);
+    new ConflictModal(this, repo, [...(this.s.merging[repo]?.files ?? [])]).open();
+  }
 
   changed(structural: boolean) {
     const [repo, j] = [...this.jobs][0] ?? [];
@@ -995,7 +1001,7 @@ export default class GitHubConnect extends Plugin {
     const l = this.live, now = Date.now();
     if (!this.jobs.size) this.statusEl?.setText(`Live: ${f.split("/").pop()} · ${l.err ? `paused: ${l.err}`
       : l.ok ? `synced ${Math.round((now - l.ok) / 1000)} s ago` : "starting"}`);
-    if (l.running || this.busy.has(repo) || !due(now, this.typed, l.ran)) return;
+    if (l.running || this.busy.has(repo) || this.s.merging[repo] || !due(now, this.typed, l.ran)) return; // a conflict waits: nothing syncs
     l.ran = now;
     const here = () => { if (info?.file?.path !== path) throw new Error("the note was closed"); };
     const doc: Doc = {
@@ -1033,7 +1039,7 @@ export default class GitHubConnect extends Plugin {
           const here = await read(f), base = await text(R, f), theirs = await text(T, f);
           if (!here || base === null || theirs === null) continue; // ponytail: adds and deletes wait for the full Sync
           const [d, cur] = here;
-          if (cur.includes("<<<<<<<")) return "conflict";
+          if (cur.includes("<<<<<<<")) { this.s.merging[repo] ??= { theirs: "", files: [f] }; return "conflict"; }
           const m = cur === base ? { text: theirs, clean: true } : theirs === base ? { text: cur, clean: true } : merge3(base, cur, theirs, who);
           if (!m.clean) { // the same word changed here and there: markers, then the conflict view
             await d.write(cur, m.text);
@@ -1576,7 +1582,7 @@ class ReviewModal extends Modal {
 class ConflictModal extends Modal {
   constructor(private p: GitHubConnect, private repo: string, private files: string[]) { super(p.app); }
   onOpen() { this.modalEl.style.width = "min(900px, 95vw)"; this.next(); }
-  onClose() { this.contentEl.empty(); }
+  onClose() { this.contentEl.empty(); this.p.resolving.delete(this.repo); }
 
   async next() {
     const a = this.app.vault.adapter;
