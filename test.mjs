@@ -12,7 +12,7 @@ const stub = `
 export class Plugin { constructor(app) { this.app = app } async loadData() { return {} } async saveData() {} }
 export class PluginSettingTab {} export class Setting {} export class ItemView {}
 export class Notice { constructor(m) { (globalThis.notices ??= []).push(m) } hide() {} }
-export class Modal {} export class Component {} export class MarkdownView {} export class TFile {} export const MarkdownRenderer = {};
+export class Modal {} export class ExtraButtonComponent {} export const setTooltip = () => {}; export class Component {} export class MarkdownView {} export class TFile {} export const MarkdownRenderer = {};
 export const normalizePath = (x) => x.split("/").filter(Boolean).join("/") || "/";
 // Local git server goes over real HTTP; everything else to the fake GitHub API.
 export async function requestUrl(o) {

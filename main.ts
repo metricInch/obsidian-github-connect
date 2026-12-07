@@ -3,7 +3,7 @@ import git, { GitHttpRequest, GitHttpResponse } from "isomorphic-git";
 // @ts-ignore: no types; the 3-way line merge isomorphic-git itself uses
 import diff3Merge from "diff3";
 import {
-  App, DataAdapter, ItemView, MarkdownView, Modal, Notice, Plugin, PluginSettingTab, Setting, Stat, TAbstractFile, TFile, WorkspaceLeaf,
+  App, DataAdapter, ExtraButtonComponent, setTooltip, ItemView, MarkdownView, Modal, Notice, Plugin, PluginSettingTab, Setting, Stat, TAbstractFile, TFile, WorkspaceLeaf,
   RequestUrlResponse, normalizePath, requestUrl,
 } from "obsidian";
 
@@ -1428,17 +1428,28 @@ class VaultsView extends ItemView {
         const n = c.files.length, conflict = c.state === "Conflicts with main", own = owns(c, p.s.login);
         const who = own ? (c.people?.length ? ` · with ${c.people.join(", ")}` : "") : ` · ${c.branch.split("/")[1]}'s change, you joined`;
         const here = !c.pushed && !c.pr; // a draft only on this device
-        const r = new Setting(el).setName(`↳ ${c.title ?? titleOf(c.files.length ? c.files : ["Your draft"])}`)
-          .setDesc(`${c.state ?? "Draft"} · ${n} note${n === 1 ? "" : "s"}${who}${here ? " · on this device only" : ""}`);
-        if (here) r.setTooltip("Not on GitHub yet: it stays on this device (your other devices don't see it) until you publish it.");
-        if (isDraft(c) && c.tip && !job) r.addButton((b) => b.setButtonText("Publish").setCta().onClick(() => new PublishModal(p, name, c).open()));
+        // one small line under its vault: title, status, small buttons; the details are in its tooltip
+        const row = el.createDiv();
+        row.style.cssText = "display:flex;align-items:center;gap:6px;padding:1px 0 1px 14px;font-size:var(--font-ui-smaller);line-height:1.5";
+        const t = row.createSpan({ text: `↳ ${c.title ?? titleOf(c.files.length ? c.files : ["Your draft"])}` });
+        t.style.cssText = "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+        row.createSpan({ text: `${c.state ?? "Draft"} · ${n}` }).style.color = "var(--text-muted)";
+        setTooltip(row, `${c.state ?? "Draft"} · ${n} note${n === 1 ? "" : "s"}${who}` +
+          (here ? " · on this device only: not on GitHub or your other devices until you publish" : ""));
+        const btn = (text: string, f: () => void) => {
+          const b = row.createEl("button", { text, cls: "mod-cta" });
+          b.style.cssText = "font-size:var(--font-ui-smaller);padding:0 8px;height:20px";
+          b.onclick = f;
+        };
+        const icon = (id: string, tip: string, f: () => void) => new ExtraButtonComponent(row).setIcon(id).setTooltip(tip).onClick(f);
+        if (isDraft(c) && c.tip && !job) btn("Publish", () => new PublishModal(p, name, c).open());
         if (!isDraft(c) && own && !shared(c, p.s.login) && c.tip !== c.pushed && !job)
-          r.addButton((b) => b.setButtonText("Publish update").setCta().onClick(() =>
-            p.publishUpdate(name, c).then((m) => new Notice(`${name}: ${m}`), (e) => new Notice(`${name}: ${e.message}`, 15000))));
-        if (c.pr) r.addButton((b) => b.setButtonText("Copy link").onClick(() =>
-          navigator.clipboard.writeText(changeLink(name, c.branch, c.hold?.[0] ?? c.files[0] ?? "")).then(() => new Notice("Change link copied"))));
-        if (!own && !job) r.addButton((b) => b.setButtonText("Leave").onClick(() => p.leave(name, c).catch((e) => new Notice(`${name}: ${e.message}`))));
-        if (c.url) r.addButton((b) => b.setButtonText(conflict ? "Fix on GitHub" : "GitHub").onClick(() => window.open(conflict ? `${c.url}/conflicts` : c.url)));
+          btn("Update", () => p.publishUpdate(name, c).then((m) => new Notice(`${name}: ${m}`), (e) => new Notice(`${name}: ${e.message}`, 15000)));
+        if (c.pr) icon("link", "Copy change link", () =>
+          navigator.clipboard.writeText(changeLink(name, c.branch, c.hold?.[0] ?? c.files[0] ?? "")).then(() => new Notice("Change link copied")));
+        if (!own && !job) icon("log-out", "Leave this change", () => p.leave(name, c).catch((e) => new Notice(`${name}: ${e.message}`)));
+        if (c.url) icon(conflict ? "alert-triangle" : "github", conflict ? "Conflicts with main: fix on GitHub" : "Open on GitHub",
+          () => window.open(conflict ? `${c.url}/conflicts` : c.url));
       }
     }
     new Setting(el).setName("Shareable links")
