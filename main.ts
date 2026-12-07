@@ -154,7 +154,7 @@ export default class GitHubConnect extends Plugin {
     this.register(() => Object.values(this.timers).forEach((t) => clearTimeout(t)));
     this.registerInterval(window.setInterval(() => this.liveTick(), 1000));
     // Vaults that need approval download main by themselves: at start, then every 5 min. Others stay manual.
-    this.app.workspace.onLayoutReady(() => this.autoStart());
+    this.app.workspace.onLayoutReady(() => this.whoami().then(() => this.autoStart()));
     this.registerInterval(window.setInterval(() => this.autoTick(), 5000));
     this.addCommand({ id: "sign-in", name: "Sign in", callback: () => this.signIn().catch((e) => new Notice(`GitHub: ${e.message}`)) });
     this.addCommand({ id: "vaults", name: "Open vaults", callback: () => this.openView() });
@@ -524,6 +524,19 @@ export default class GitHubConnect extends Plugin {
     };
   }
 
+  // Your GitHub login names your branches and your commits. A device can hold a token without it (signed in by an
+  // older version, or its settings were reset): ask GitHub, and rename drafts made without it ("change//…").
+  async whoami() {
+    if (this.s.login) return true;
+    const me = this.token ? await this.json("/user").catch(() => null) : null;
+    if (!me?.login) return false;
+    this.s.login = me.login; this.s.id = me.id;
+    for (const list of Object.values(this.s.changes))
+      for (const c of list) if (c.branch.startsWith("change//")) c.branch = c.branch.replace("change//", `change/${me.login}/`);
+    await this.save();
+    return true;
+  }
+
   get author() {
     return { name: this.s.login, email: `${this.s.id ? `${this.s.id}+` : ""}${this.s.login}@users.noreply.github.com` };
   }
@@ -532,6 +545,7 @@ export default class GitHubConnect extends Plugin {
   // Returns a one-line summary; throws with a readable message.
   async sync(repo: string, say: (step: string, done?: number) => void, auto = false): Promise<string> {
     if (!this.token) throw new Error("sign in first");
+    if (!(await this.whoami())) throw new Error("could not read your GitHub login: check the connection, or Sign in again");
     if (this.live?.repo === repo) await this.live.running; // a near-live round finishes first
     await this.tracking[repo]?.catch(() => {}); // so does a tracking commit
     await this.app.workspace.getActiveViewOfType(MarkdownView)?.save(); // the editor's newest text is on disk
@@ -663,6 +677,7 @@ export default class GitHubConnect extends Plugin {
   }
   async trackNow(repo: string) {
     if (this.busy.has(repo) || this.s.merging[repo] || !this.s.seen[repo]) return 0;
+    if (!(await this.whoami())) return 0; // offline with no login yet: the edits wait on disk for the next try
     this.busy.add(repo);
     try {
       const fs = this.g.fs, dir = repo, a = this.app.vault.adapter, author = this.author, me = this.s.login, B = this.s.seen[repo];

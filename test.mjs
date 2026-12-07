@@ -218,6 +218,7 @@ globalThis.github = async ({ url, method = "GET", body }) => {
   const p = new URL(url).pathname, b = body ? JSON.parse(body) : {};
   let m;
   if ((m = p.match(/^\/repos\/IsometriaInternal\/([^/]+)\/rules\/branches\/main$/))) return ok(governedRepos.has(m[1]) ? [{ type: "pull_request", parameters: { required_approving_review_count: 1, require_code_owner_review: true } }] : []);
+  if (p === "/user") return ok({ login: "ivy", id: 9 });
   if (p === "/graphql") {
     if (fail.graphql && fail.graphql--) return { status: 502, json: { message: "Bad gateway" } };
     const pr = prs.find((x) => x.node_id === b.variables.id);
@@ -547,6 +548,20 @@ try {
   assert.equal(ben.read("new.md"), "hi both\n", "main reached Ben");
   assert.equal(ben.read("n2.md"), "ben\n", "his own change still shows");
   console.log("ok: governed vault: tracked here as you work (file events, offline), publish, publish update, main into drafts, interrupted sync, second device, conflict, merge, discard");
+
+  // a device that has a token but lost its login (seen on an iPad): the login comes from GitHub, and a draft
+  // named before that ("change//…", which git refuses) is renamed, so tracking works
+  const ivy = devG("ivy", "");
+  assert.equal(await ivy.sync(), "pulled");
+  assert.equal(ivy.p.s.login, "ivy", "asked GitHub");
+  await ivy.sync();
+  ivy.p.s.login = "";
+  ivy.p.s.changes.gov = [{ branch: "change//202612070759-sgj9", tip: "", base: ivy.p.s.seen.gov, files: [] }];
+  ivy.write("ivy.md", "ivy\n"); ivy.p.touched("gov/ivy.md");
+  assert.equal(await ivy.p.track("gov"), 1);
+  assert.deepEqual(ivy.mine().map((c) => [c.branch, c.files]), [["change/ivy/202612070759-sgj9", ["ivy.md"]]]);
+  assert.equal(ivy.here("change/ivy/202612070759-sgj9", "ivy.md"), "ivy");
+  console.log("ok: login missing on a device: read from GitHub, broken draft name repaired");
 
   // ---- several notes per publish, sharing a change, near-live ----
   const team = bareOf("team");
