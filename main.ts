@@ -1232,13 +1232,19 @@ class VaultsView extends ItemView {
       } else {
         row.setDesc(p.errors[name] ? `Failed: ${p.errors[name]}`
           : m ? `Conflicts to fix: ${m.files.join(", ")}`
-          : here ? `In folder ${name}/ · synced ${p.s.synced[name] ? ago(p.s.synced[name]) : "never"}${p.autoOn(name) ? " · Syncs automatically" : ""}`
+          : here ? `In folder ${name}/ · synced ${p.s.synced[name] ? ago(p.s.synced[name]) : "never"}`
           : folder ? `Folder ${name}/ is here but not linked to git yet. Your notes are kept.` : "Not on this device");
       }
       if (m && !job) row.addButton((b) => b.setButtonText("Resolve").setCta().onClick(() => p.resolve(name)));
       row.addButton((b) => {
-        b.setButtonText(job ? "Working…" : here ? "Sync" : folder ? "Link" : "Pull").setDisabled(!!job).onClick(() => p.run(name));
+        const auto = here && p.autoOn(name);
+        b.setButtonText(job ? "Working…" : auto ? "AutoSync" : here ? "Sync" : folder ? "Link" : "Pull").setDisabled(!!job).onClick(() => p.run(name));
         if (!here && !folder && !job) b.setCta();
+        // governed vault: syncs by itself; green so it reads as a state, still a click syncs now
+        if (auto) {
+          b.setTooltip("Syncs automatically. Click to sync now.");
+          b.buttonEl.style.cssText = "background:var(--color-green);color:var(--text-on-accent)";
+        }
       });
       for (const c of p.s.changes[name] ?? []) {
         const n = c.files.length, conflict = c.state === "Conflicts with main", own = owns(c, p.s.login);
