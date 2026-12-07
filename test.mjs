@@ -563,6 +563,16 @@ try {
   assert.equal(ivy.here("change/ivy/202612070759-sgj9", "ivy.md"), "ivy");
   console.log("ok: login missing on a device: read from GitHub, broken draft name repaired");
 
+  // the 30-second check: nothing moved, nothing runs; main moved on GitHub (an approved change merged), the round runs now
+  await new Promise((r) => { const t = setInterval(() => { if (!ivy.p.jobs.size) { clearInterval(t); r(); } }, 50); });
+  assert.equal(await ivy.p.probe("gov"), false);
+  gsh(`git fetch -q origin main && git reset -q --hard FETCH_HEAD && echo merged > merged.md && git add merged.md && git commit -qm "approved change (#99)" && git push -q origin main`);
+  assert.equal(await ivy.p.probe("gov"), true);
+  await new Promise((r) => { const t = setInterval(() => { if (!ivy.p.jobs.size) { clearInterval(t); r(); } }, 50); });
+  assert.equal(ivy.read("merged.md"), "merged\n", "main came in without a Sync press");
+  assert.equal(await ivy.p.probe("gov"), false);
+  console.log("ok: 30-second check: main moved on GitHub, round runs at once");
+
   // ---- several notes per publish, sharing a change, near-live ----
   const team = bareOf("team");
   sh(`git init -q --bare -b main ${team} && git -C ${team} config http.receivepack true && cd sg && git push -q ${team} main`);

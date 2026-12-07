@@ -265,7 +265,25 @@ export default class GitHubConnect extends Plugin {
       if (!this.autoOn(repo) || this.s.merging[repo] || (this.live?.repo === repo && this.live.running)) continue;
       const running = this.jobs.has(repo) || this.busy.has(repo);
       if (autoDue(now, this.s.synced[repo], this.failed[repo] ?? 0, running)) this.run(repo, true);
+      else if (!running && now - (this.probed[repo] ?? 0) >= 30_000 && now - (this.failed[repo] ?? 0) >= 300_000) this.probe(repo);
     }
+  }
+
+  // Every 30 s between rounds: did main move, or did someone push to a shared change of yours? One small request
+  // (GitHub's list of branches); if so the round runs now, so an approval shows up as merged in ~30 s, not 5 min.
+  probed: Record<string, number> = {};
+  async probe(repo: string) {
+    this.probed[repo] = Date.now();
+    await this.fresh();
+    const { fs, onAuth } = this.g, branch = (await git.currentBranch({ fs, dir: repo }).catch(() => null)) ?? "main";
+    const refs = await git.listServerRefs({ http: { request: gitHttp }, onAuth, url: `${this.base}/${OWNER}/${repo}.git`, protocolVersion: 1 })
+      .catch(() => null);
+    if (!refs) return false; // offline: the 5-minute round retries
+    const at = new Map(refs.map((r) => [r.ref, r.oid])), main = at.get(`refs/heads/${branch}`);
+    const moved = (!!main && main !== this.s.seen[repo]) ||
+      !!this.s.changes[repo]?.some((c) => c.pushed && at.has(`refs/heads/${c.branch}`) && at.get(`refs/heads/${c.branch}`) !== c.pushed);
+    if (moved && !this.jobs.has(repo) && !this.busy.has(repo)) this.run(repo, true);
+    return moved;
   }
 
   resolve(repo: string) { new ConflictModal(this, repo, [...(this.s.merging[repo]?.files ?? [])]).open(); }

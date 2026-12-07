@@ -163,6 +163,7 @@ can't mistake `main`'s newer notes for edits made here. That is what happened in
 - when Obsidian starts (the plugin asks GitHub once per vault whether it has the rule; a vault pulled later is
   checked right after its Pull);
 - every 5 minutes;
+- within about 30 s of `main` moving on GitHub, or of someone pushing to a shared change you are in. A check every 30 s only lists GitHub's branches (one small request).
 - on return to the foreground, if the last Sync was over 5 minutes ago.
 Edits don't wait for it: tracking commits them locally as you work.
 
