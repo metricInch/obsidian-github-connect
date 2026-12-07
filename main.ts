@@ -303,14 +303,14 @@ export default class GitHubConnect extends Plugin {
     const r = await this.gh(path, method, body);
     if (r.status >= 400) {
       const m: string = r.json?.message ?? `HTTP ${r.status}`;
-      throw new Error(/not accessible by integration/i.test(m) ? `${m}: the GitHub app needs the Pull requests permission (an org owner adds it)` : m);
+      throw new Error(hint(m));
     }
     return r.json;
   }
 
   async gql(query: string, variables: object) {
     const r = await this.json("/graphql", "POST", { query, variables });
-    if (r.errors?.length) throw new Error(r.errors[0].message);
+    if (r.errors?.length) throw new Error(hint(r.errors[0].message)); // GraphQL refusals come back as 200
     return r.data;
   }
 
@@ -981,13 +981,15 @@ export const pick = (text: string, picks: Pick[]) => {
   return text.replace(HUNK, (_, o: string, t: string) => { const k = picks[i++]; return k === "ours" ? o : k === "theirs" ? t : o + t; });
 };
 
+const hint = (m: string) =>
+  /not accessible by integration/i.test(m) ? `${m}: the GitHub app needs the Pull requests permission (an org owner adds it)` : m;
 const isDraft = (c: Change) => !c.state || c.state === "Draft";
 const owns = (c: Change, login: string) => c.branch.startsWith(`change/${login}/`);
 export const changeLink = (repo: string, branch: string, file: string) =>
   `obsidian://github-connect?repo=${encodeURIComponent(repo)}&change=${encodeURIComponent(branch)}&file=${encodeURIComponent(file)}`;
 export const ruleText = (p: any) => {
-  const n = p.required_approving_review_count ?? 0;
-  return n ? `Needs ${n} approval${n > 1 ? "s" : ""}${p.require_code_owner_review ? " from code owners" : ""}` : "Needs no approval";
+  const n = p.required_approving_review_count ?? 0, team = p.required_reviewers?.length ? " from the required reviewers" : "";
+  return n ? `Needs ${n} approval${n > 1 ? "s" : ""}${p.require_code_owner_review ? " from code owners" : team}` : "Needs no approval";
 };
 // Near-live timing: 3 s after typing stops, at least every 10 s while it goes on, every 10 s when idle.
 // Automatic Sync of a vault that needs approval: 30 s after typing stops (if typed since the last Sync),
