@@ -155,7 +155,7 @@ export default class GitHubConnect extends Plugin {
     this.registerInterval(window.setInterval(() => this.liveTick(), 1000));
     // Vaults that need approval download main by themselves: at start, then every 5 min. Others stay manual.
     this.app.workspace.onLayoutReady(() => this.whoami().then(() => this.autoStart()));
-    this.registerInterval(window.setInterval(() => this.autoTick(), 5000));
+    this.registerInterval(window.setInterval(() => this.autoTick(), 1000));
     this.addCommand({ id: "sign-in", name: "Sign in", callback: () => this.signIn().catch((e) => new Notice(`GitHub: ${e.message}`)) });
     this.addCommand({ id: "vaults", name: "Open vaults", callback: () => this.openView() });
     this.addCommand({ id: "sync-current", name: "Sync the vault of the current note", checkCallback: (checking) => {
@@ -265,12 +265,14 @@ export default class GitHubConnect extends Plugin {
       if (!this.autoOn(repo) || this.s.merging[repo] || (this.live?.repo === repo && this.live.running)) continue;
       const running = this.jobs.has(repo) || this.busy.has(repo);
       if (autoDue(now, this.s.synced[repo], this.failed[repo] ?? 0, running)) this.run(repo, true);
-      else if (!running && now - (this.probed[repo] ?? 0) >= 30_000 && now - (this.failed[repo] ?? 0) >= 300_000) this.probe(repo);
+      else if (!running && now - (this.probed[repo] ?? 0) >= 5_000 && now - (this.failed[repo] ?? 0) >= 300_000) this.probe(repo);
     }
   }
 
-  // Every 30 s between rounds: did main move, or did someone push to a shared change of yours? One small request
-  // (GitHub's list of branches); if so the round runs now, so an approval shows up as merged in ~30 s, not 5 min.
+  // Every 5 s between rounds (Obsidian in front): did main move, or did someone push to a shared change of yours?
+  // One small git request (GitHub's list of branches, not counted in the API's hourly limit); only if something
+  // moved does the round run, so an approval shows up as merged in seconds. ponytail: GitHub publishes no limit for
+  // frequent git requests; a failed check waits a minute.
   probed: Record<string, number> = {};
   async probe(repo: string) {
     this.probed[repo] = Date.now();
@@ -278,7 +280,7 @@ export default class GitHubConnect extends Plugin {
     const { fs, onAuth } = this.g, branch = (await git.currentBranch({ fs, dir: repo }).catch(() => null)) ?? "main";
     const refs = await git.listServerRefs({ http: { request: gitHttp }, onAuth, url: `${this.base}/${OWNER}/${repo}.git`, protocolVersion: 1 })
       .catch(() => null);
-    if (!refs) return false; // offline: the 5-minute round retries
+    if (!refs) { this.probed[repo] = Date.now() + 55_000; return false; } // offline or throttled: next check in a minute
     const at = new Map(refs.map((r) => [r.ref, r.oid])), main = at.get(`refs/heads/${branch}`);
     const moved = (!!main && main !== this.s.seen[repo]) ||
       !!this.s.changes[repo]?.some((c) => c.pushed && at.has(`refs/heads/${c.branch}`) && at.get(`refs/heads/${c.branch}`) !== c.pushed);

@@ -163,7 +163,7 @@ can't mistake `main`'s newer notes for edits made here. That is what happened in
 - when Obsidian starts (the plugin asks GitHub once per vault whether it has the rule; a vault pulled later is
   checked right after its Pull);
 - every 5 minutes;
-- within about 30 s of `main` moving on GitHub, or of someone pushing to a shared change you are in. A check every 30 s only lists GitHub's branches (one small request).
+- within a few seconds of `main` moving on GitHub, or of someone pushing to a shared change you are in. A check every 5 s (Obsidian in front) only lists GitHub's branches: one small git request, not counted in the API's 5,000-an-hour limit. A failed check waits a minute. A full round every 5 s would use 2,000-3,000 API calls an hour per vault and device, so the round only runs when something moved.
 - on return to the foreground, if the last Sync was over 5 minutes ago.
 Edits don't wait for it: tracking commits them locally as you work.
 
