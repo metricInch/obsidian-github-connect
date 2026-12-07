@@ -1,7 +1,9 @@
 import { Buffer } from "buffer";
 import git, { GitHttpRequest, GitHttpResponse } from "isomorphic-git";
+// @ts-ignore: no types; the 3-way line merge isomorphic-git itself uses
+import diff3Merge from "diff3";
 import {
-  App, DataAdapter, ItemView, Modal, Notice, Plugin, PluginSettingTab, Setting, Stat, TFile, WorkspaceLeaf,
+  App, DataAdapter, ItemView, MarkdownView, Modal, Notice, Plugin, PluginSettingTab, Setting, Stat, TFile, WorkspaceLeaf,
   RequestUrlResponse, normalizePath, requestUrl,
 } from "obsidian";
 
@@ -14,8 +16,26 @@ interface Settings {
   synced: Record<string, number>;
   merging: Record<string, { theirs: string; files: string[] }>;
   vaultlessLinks: boolean; // "Copy Obsidian URL (no vault)" in the file menu
+  changes: Record<string, Change[]>; // governed vaults: repo -> your open changes on this device
+  seen: Record<string, string>; // governed vaults: repo -> the main commit this folder shows
+  moves: Record<string, Move[]>; // governed vaults: notes to move to a new change on the next Sync
 }
-const DEFAULTS: Settings = { login: "", id: 0, expires: 0, synced: {}, merging: {}, vaultlessLinks: true };
+// Notes going to a new change (branch named up front, so its link can be copied before the Sync).
+// hold: keep them in it even while unchanged (a note shared to work on together).
+interface Move { branch: string; files: string[]; hold?: boolean }
+// Where text is read and written: the open editor, or the note on disk.
+export interface Doc { read(): string | Promise<string>; write(now: string, next: string): void | Promise<void> }
+// A change: notes on their way to main, on branch change/<login>/<stamp>, with a pull request once pushed.
+// tip = the branch commit this folder shows; base = the main commit it was last brought up to date with.
+interface Change {
+  branch: string; tip: string; base: string; files: string[];
+  pr?: number; id?: string; url?: string; title?: string; state?: string;
+  hold?: string[]; // notes kept in the change while unchanged (shared to work on together)
+  people?: string[]; // assignees: who joined it from a change link
+}
+// A pull request that waits for your approval.
+interface Ask { repo: string; number: number; title: string; url: string; by: string }
+const DEFAULTS: Settings = { login: "", id: 0, expires: 0, synced: {}, merging: {}, vaultlessLinks: true, changes: {}, seen: {}, moves: {} };
 // GitHub App "Obsidian-GitHub-Connect", owned by and installable only on IsometriaInternal.
 const CLIENT_ID = "Iv23liN72h2n3K7zuhDS"; // public by design: device flow has no secret
 const OWNER = "IsometriaInternal";
@@ -77,7 +97,7 @@ export default class GitHubConnect extends Plugin {
   async onload() {
     const d = (await this.loadData()) ?? {};
     if (d.token) { this.token = d.token; delete d.token; } // move 0.1.0 plaintext token out of data.json
-    this.s = { ...DEFAULTS, synced: {}, merging: {}, ...d };
+    this.s = { ...DEFAULTS, synced: {}, merging: {}, changes: {}, seen: {}, moves: {}, ...d };
     await this.save();
     this.addSettingTab(new Tab(this.app, this));
     this.registerView(VIEW, (leaf) => new VaultsView(leaf, this));
@@ -86,6 +106,41 @@ export default class GitHubConnect extends Plugin {
     // First run (nothing pulled yet): open the panel so nobody has to find the icon.
     this.app.workspace.onLayoutReady(() => { if (!Object.keys(this.s.synced).length) this.openView(); });
     this.app.workspace.onLayoutReady(() => this.claudeMd().catch(() => {}));
+    // Changes waiting for your approval: now, then every 10 minutes while Obsidian is open.
+    this.app.workspace.onLayoutReady(() => this.checkInbox());
+    this.registerInterval(window.setInterval(() => this.checkInbox(), 600_000));
+    const fail = (repo: string) => (e: any) => new Notice(`${repo}: ${e.message}`, 15000);
+    this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+      const [repo, ...rest] = file.path.split("/"), f = rest.join("/");
+      if (!(file instanceof TFile) || !this.s.seen[repo]) return; // notes of governed vaults only
+      const c = this.s.changes[repo]?.find((x) => x.files.includes(f)), own = !c || owns(c, this.s.login);
+      menu.addItem((i) => i.setTitle("Collaborate on this note").setIcon("users").onClick(() => {
+        const link = this.collaborate(repo, f);
+        navigator.clipboard.writeText(link).then(() => new Notice("Change link copied. It works for people with access to this vault."));
+        this.run(repo);
+      }));
+      if (own) menu.addItem((i) => i.setTitle("Move to a new change").setIcon("git-branch").onClick(() => { this.move(repo, [f]); this.run(repo); }));
+      if (!c) return;
+      if (c.pr) menu.addItem((i) => i.setTitle("Copy change link").setIcon("link").onClick(() =>
+        navigator.clipboard.writeText(changeLink(repo, c.branch, f)).then(() => new Notice("Change link copied"))));
+      if (c.url) menu.addItem((i) => i.setTitle("Open change on GitHub").setIcon("git-pull-request").onClick(() => window.open(c.url)));
+      if (own) menu.addItem((i) => i.setTitle("Discard my edits to this note").setIcon("undo").onClick(() => this.discard(repo, f).catch(fail(repo))));
+      else menu.addItem((i) => i.setTitle("Leave this change").setIcon("log-out").onClick(() =>
+        this.leave(repo, c).then(() => new Notice(`${repo}: left "${c.title}"`), fail(repo))));
+    }));
+    this.registerEvent(this.app.workspace.on("files-menu", (menu, all) => {
+      const files = all.filter((x) => x instanceof TFile), repo = files[0]?.path.split("/")[0] ?? "";
+      const fs = files.map((x) => x.path.slice(repo.length + 1));
+      if (!this.s.seen[repo] || files.some((x) => !x.path.startsWith(`${repo}/`))) return;
+      if (fs.some((f) => this.s.changes[repo]?.some((c) => !owns(c, this.s.login) && c.files.includes(f)))) return;
+      menu.addItem((i) => i.setTitle(`Move ${fs.length} notes to a new change`).setIcon("git-branch").onClick(() => { this.move(repo, fs); this.run(repo); }));
+    }));
+    this.registerObsidianProtocolHandler("github-connect", (q) => {
+      this.join(q).catch((e) => new Notice(`GitHub: ${e.message}`, 15000));
+    });
+    // Near-live: a shared note open in the editor syncs its change every few seconds.
+    this.registerEvent(this.app.workspace.on("editor-change", () => { this.typed = Date.now(); }));
+    this.registerInterval(window.setInterval(() => this.liveTick(), 1000));
     this.addCommand({ id: "sign-in", name: "Sign in", callback: () => this.signIn().catch((e) => new Notice(`GitHub: ${e.message}`)) });
     this.addCommand({ id: "vaults", name: "Open vaults", callback: () => this.openView() });
     this.addCommand({ id: "sync-current", name: "Sync the vault of the current note", checkCallback: (checking) => {
@@ -203,10 +258,158 @@ export default class GitHubConnect extends Plugin {
     return r;
   }
 
-  async json(path: string) {
-    const r = await this.gh(path);
-    if (r.status >= 400) throw new Error(r.json?.message ?? `HTTP ${r.status}`);
+  async json(path: string, method = "GET", body?: object) {
+    const r = await this.gh(path, method, body);
+    if (r.status >= 400) {
+      const m: string = r.json?.message ?? `HTTP ${r.status}`;
+      throw new Error(/not accessible by integration/i.test(m) ? `${m}: the GitHub app needs the Pull requests permission (an org owner adds it)` : m);
+    }
     return r.json;
+  }
+
+  async gql(query: string, variables: object) {
+    const r = await this.json("/graphql", "POST", { query, variables });
+    if (r.errors?.length) throw new Error(r.errors[0].message);
+    return r.data;
+  }
+
+  // Governed vault: main only takes approved pull requests (a ruleset with a pull-request rule). GitHub
+  // enforces it; this only decides where Sync sends edits. Open changes keep a vault governed until they close.
+  async governed(repo: string, branch: string) {
+    if (this.s.changes[repo]?.length) return true;
+    const r = await this.gh(`/repos/${OWNER}/${repo}/rules/branches/${encodeURIComponent(branch)}`);
+    // Rules unreadable: sync as before. Safe, because GitHub refuses a push to a governed main, and the next
+    // Sync that can read the rules moves the refused commit into a change.
+    return r.status < 400 && r.json.some((x: any) => x.type === "pull_request");
+  }
+
+  // Your open changes in a repo, as GitHub has them.
+  async onGitHub(repo: string): Promise<any[]> {
+    const d = await this.gql(`query($o:String!,$r:String!){repository(owner:$o,name:$r){pullRequests(states:OPEN,first:100){nodes{
+      id number title url isDraft reviewDecision mergeable headRefName headRefOid files(first:100){nodes{path}}
+      assignees(first:20){nodes{login}}}}}}`, { o: OWNER, r: repo });
+    // ponytail: first 100 open pull requests and 100 files each; page when a vault has more
+    const me = this.s.login;
+    return d.repository.pullRequests.nodes.filter((x: any) => x.headRefName.startsWith(`change/${me}/`)
+      || x.assignees.nodes.some((a: any) => a.login === me));
+  }
+
+  inbox: Ask[] = [];
+  async checkInbox() {
+    if (!this.token) return;
+    const q = encodeURIComponent(`is:pr is:open draft:false review-requested:@me org:${OWNER}`);
+    const r = await this.json(`/search/issues?q=${q}&per_page=50`).catch(() => null);
+    if (!r) return;
+    const was = new Set(this.inbox.map((x) => x.url));
+    this.inbox = r.items.map((i: any) => ({ repo: i.repository_url.split("/").pop(), number: i.number, title: i.title, url: i.html_url, by: i.user.login }));
+    const fresh = this.inbox.filter((x) => !was.has(x.url)).length;
+    if (fresh) new Notice(`${fresh} vault change${fresh > 1 ? "s wait" : " waits"} for your approval. Open GitHub vaults to review.`, 10000);
+    this.changed(true);
+  }
+
+  // Ask the approvers. Sync first, so what they approve is what is here. Auto-merge lands it once approved.
+  // leaveOut: notes unticked in the Publish window; they move to a new draft first.
+  async publish(repo: string, c: Change, title: string, why: string, leaveOut: string[] = []) {
+    if (leaveOut.length) this.move(repo, leaveOut);
+    await this.sync(repo, () => {});
+    if (!this.s.changes[repo]?.includes(c) || !c.id) throw new Error("this change is no longer open");
+    await this.json(`/repos/${OWNER}/${repo}/pulls/${c.pr}`, "PATCH", { title, body: `${why ? `${why}\n\n` : ""}Proposed in Obsidian by ${this.s.login}.` });
+    await this.gql(`mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){clientMutationId}}`, { id: c.id });
+    Object.assign(c, { title, state: "In review" });
+    await this.save();
+    this.changed(true);
+    try {
+      await this.gql(`mutation($id:ID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:SQUASH}){clientMutationId}}`, { id: c.id });
+      return "sent for approval; it goes into main once approved";
+    } catch (e: any) {
+      return `sent for approval. It will not merge by itself (${e.message}): the approver merges it`;
+    }
+  }
+
+  // "Needs 1 approval from code owners": main's pull-request rule, for the Publish window.
+  async approvalRule(repo: string) {
+    const r = await this.gh(`/repos/${OWNER}/${repo}/rules/branches/main`).catch(() => null);
+    const p = r && r.status < 400 ? r.json.find((x: any) => x.type === "pull_request")?.parameters : null;
+    return p ? ruleText(p) : "";
+  }
+
+  // Notes to a new change of yours, done by the next Sync. Returns the new branch.
+  move(repo: string, files: string[], hold = false) {
+    const branch = `change/${this.s.login}/${stamp()}`;
+    (this.s.moves[repo] ??= []).push({ branch, files, hold });
+    this.save();
+    return branch;
+  }
+
+  // Share a note: it gets a change of its own (unless it already has one) and the link to it.
+  collaborate(repo: string, f: string) {
+    const c = this.s.changes[repo]?.find((x) => x.files.includes(f));
+    if (c && (!owns(c, this.s.login) || c.files.length === 1)) {
+      if (owns(c, this.s.login)) c.hold = [f];
+      return changeLink(repo, c.branch, f);
+    }
+    return changeLink(repo, this.move(repo, [f], true), f);
+  }
+
+  // A change link was opened: join that change (as an assignee of its pull request), Sync, open the note.
+  async join(q: Record<string, string>) {
+    const { repo = "", change: branch = "", file = "" } = q, me = this.s.login;
+    if (!this.token) throw new Error("sign in first, then open the link again");
+    if (!branch.startsWith("change/") || file.split("/").includes("..")) throw new Error("this is not a change link");
+    if (!(this.names ??= await this.vaults()).includes(repo)) throw new Error(`You don't have access to ${repo}. Ask an owner.`);
+    if (!(await this.app.vault.adapter.exists(`${repo}/.git`))) await this.sync(repo, () => {});
+    const [pr] = await this.json(`/repos/${OWNER}/${repo}/pulls?state=open&head=${OWNER}:${encodeURIComponent(branch)}`);
+    if (!pr) throw new Error("this change is no longer open: it was merged or closed");
+    if (!branch.startsWith(`change/${me}/`) && !pr.assignees.some((x: any) => x.login === me)) {
+      const r = await this.json(`/repos/${OWNER}/${repo}/issues/${pr.number}/assignees`, "POST", { assignees: [me] });
+      if (!r.assignees.some((x: any) => x.login === me)) throw new Error(`you can read this change but not edit it: that needs write access to ${repo}`);
+    }
+    const list = (this.s.changes[repo] ??= []);
+    let c = list.find((x) => x.branch === branch);
+    if (!c) list.push((c = { branch, tip: "", base: "", files: [] }));
+    if (file && !c.files.includes(file)) c.files.push(file);
+    if (file) c.hold = [...new Set([...(c.hold ?? []), file])];
+    await this.sync(repo, () => {});
+    if (file) await this.app.workspace.openLinkText(`${repo}/${file}`, "", false);
+    return c;
+  }
+
+  // Stop working on someone else's change: your last edits reach it first, then its notes go back to main here.
+  async leave(repo: string, c: Change) {
+    await this.sync(repo, () => {});
+    if (c.pr) await this.json(`/repos/${OWNER}/${repo}/issues/${c.pr}/assignees`, "DELETE", { assignees: [this.s.login] });
+    const list = this.s.changes[repo] ?? [];
+    if (list.includes(c)) list.splice(list.indexOf(c), 1);
+    for (const f of c.files) await this.put(repo, this.s.seen[repo], f);
+    await this.save();
+    this.changed(true);
+  }
+
+  // Back to main's version (a new note is removed) and out of its change. Done by Sync, against the newest main.
+  discarded = new Set<string>();
+  async discard(repo: string, f: string) {
+    this.discarded.add(`${repo}/${f}`);
+    this.run(repo);
+  }
+
+  async statuses(repo: string, c: Change) {
+    const { fs } = this.g, has = (oid: string, filepath: string) => git.readBlob({ fs, dir: repo, oid, filepath }).then(() => true, () => false);
+    return Promise.all(c.files.map(async (f) =>
+      [f, !(await has(c.tip, f)) ? "Deleted" : !(await has(this.s.seen[repo], f)) ? "Added" : "Edited"] as const));
+  }
+
+  // Write a commit's version of one note into the folder (removed if the commit has none).
+  async put(repo: string, commit: string, f: string) {
+    const { fs } = this.g, a = this.app.vault.adapter, x = `${repo}/${f}`;
+    const b = await git.readBlob({ fs, dir: repo, oid: commit, filepath: f }).catch(() => null);
+    if (!b) {
+      if (await a.exists(x)) await a.remove(x);
+      await git.remove({ fs, dir: repo, filepath: f });
+      return;
+    }
+    await mkdirs(a, x);
+    await a.writeBinary(x, b.blob.buffer.slice(b.blob.byteOffset, b.blob.byteOffset + b.blob.byteLength) as ArrayBuffer);
+    await git.add({ fs, dir: repo, filepath: f }); // index as a cache only: governed Sync never commits from it
   }
 
   // Vaults = OWNER repos the app is installed on AND this user can access (GitHub does the intersection).
@@ -240,6 +443,8 @@ export default class GitHubConnect extends Plugin {
   // Returns a one-line summary; throws with a readable message.
   async sync(repo: string, say: (step: string, done?: number) => void): Promise<string> {
     if (!this.token) throw new Error("sign in first");
+    if (this.live?.repo === repo) await this.live.running; // a near-live round finishes first
+    await this.app.workspace.getActiveViewOfType(MarkdownView)?.save(); // the editor's newest text is on disk
     if (this.busy.has(repo)) throw new Error("already syncing");
     this.busy.add(repo);
     try {
@@ -259,6 +464,7 @@ export default class GitHubConnect extends Plugin {
       }
 
       if (!(await a.exists(`${repo}/.git`))) {
+        delete this.s.seen[repo]; delete this.s.changes[repo]; // a new copy: changes on GitHub are found again
         if (await a.exists(repo)) {
           try { return this.done(repo, await this.adopt(repo, onProgress, unfinished)); }
           catch (e) { await a.rmdir(`${repo}/.git`, true).catch(() => {}); throw e; } // undo only what we added
@@ -285,6 +491,7 @@ export default class GitHubConnect extends Plugin {
         await git.fetch({ ...g, dir, singleBranch: true, ref: branch, tags: false });
         if (await git.resolveRef({ fs, dir, ref: `refs/remotes/origin/${branch}` }).catch(() => null)) {
           await a.rmdir(`${repo}/.git`, true);
+          delete this.s.seen[repo]; delete this.s.changes[repo];
           return this.done(repo, await this.adopt(repo, onProgress));
         }
       }
@@ -294,6 +501,8 @@ export default class GitHubConnect extends Plugin {
           if ((await a.exists(`${repo}/${f}`)) && (await a.read(`${repo}/${f}`)).includes("<<<<<<<"))
             throw new Error(`still has conflict markers: ${f}. Edit it, then Sync`);
       }
+      if ((await git.resolveRef({ fs, dir, ref: "HEAD" }).catch(() => null)) && (await this.governed(repo, branch)))
+        return this.done(repo, await this.syncChanges(repo, branch, say, onProgress));
 
       say("Saving your changes");
       const changed = await stageAll(fs, dir);
@@ -340,6 +549,317 @@ export default class GitHubConnect extends Plugin {
     } finally {
       this.busy.delete(repo);
     }
+  }
+
+  // Sync in a governed vault. Nothing goes to main: every edit here goes to one of your changes (a branch and
+  // its pull request), and main comes in for every note no change holds. The folder shows main + your changes.
+  async syncChanges(repo: string, branch: string, say: (step: string, done?: number) => void, onProgress: (p: any) => void) {
+    const g = this.g, fs = g.fs, dir = repo, a = this.app.vault.adapter, author = this.author, me = this.s.login;
+    const list = (this.s.changes[repo] ??= []);
+    // B: the main this folder shows. It moves only after main's notes are written here, so an interrupted
+    // Sync can't mistake main's newer notes for edits made here (the 2026-11 stale-folder rollbacks).
+    const B = (this.s.seen[repo] ??= await git.resolveRef({ fs, dir, ref: `refs/remotes/origin/${branch}` })
+      .catch(() => git.resolveRef({ fs, dir, ref: "HEAD" })));
+    const resolved = this.s.merging[repo]; // conflicts fixed by hand since the last Sync
+    delete this.s.merging[repo];
+    try {
+      say("Downloading new commits");
+      await git.fetch({ ...g, dir, singleBranch: true, ref: branch, tags: false, onProgress });
+      const M = await git.resolveRef({ fs, dir, ref: `refs/remotes/origin/${branch}` });
+      say("Checking GitHub");
+      const open = await this.onGitHub(repo);
+
+      const blob = (c: string, f: string) => git.readBlob({ fs, dir, oid: c, filepath: f }).then((b) => b.oid, () => null);
+      const disk = async (f: string) => (await a.exists(`${repo}/${f}`))
+        ? (await git.hashBlob({ object: new Uint8Array(await a.readBinary(`${repo}/${f}`)) })).oid : null;
+      const conflicts: string[] = [];
+      const stop = async (theirs: string) => {
+        this.s.merging[repo] = { theirs, files: conflicts };
+        throw new Error(`edited here and on GitHub: ${conflicts.join(", ")}. Fix the <<<<<<< / >>>>>>> parts in those notes, then Sync`);
+      };
+      // 3-way merge commit `theirs`'s version of a note into the one here; base = the version both started from
+      const text = async (oid: string | null) => (oid ? new TextDecoder().decode((await git.readBlob({ fs, dir, oid })).blob) : "");
+      const mergeIn = async (f: string, base: string | null, theirs: string) => {
+        const x = `${repo}/${f}`, here = await a.exists(x), tb = await blob(theirs, f);
+        if (!here && !tb) return true; // deleted on both sides
+        const mine = here ? await a.read(x) : "", t = await text(tb);
+        if ((mine + t).includes("\0")) return true; // ponytail: binary file edited on both sides keeps yours
+        const who = (await git.readCommit({ fs, dir, oid: theirs })).commit.author.name;
+        const m = merge3(await text(base), mine, t, who);
+        await mkdirs(a, x);
+        await a.write(x, m.text);
+        return m.clean;
+      };
+
+      // 1. Edits made here: a note a change holds against that change, any other note against B
+      const holder = new Map<string, Change>();
+      for (const c of list) for (const f of c.files) holder.set(f, c);
+      for (const k of this.discarded) if (k.startsWith(`${repo}/`)) { this.discarded.delete(k); await this.put(repo, M, k.slice(repo.length + 1)); }
+      const edits = new Map<string, Change | undefined>(), baseOf = new Map<string, string | null>();
+      for (const [f, c] of holder) if ((await disk(f)) !== (await blob(c.tip, f))) edits.set(f, c);
+      for (const [f, h, w] of await git.statusMatrix({ fs, dir, ref: B }))
+        if (!holder.has(f) && (h ? w !== 1 : w !== 0)) { edits.set(f, undefined); baseOf.set(f, await blob(B, f)); }
+
+      // 2. Changes GitHub merged or closed: notes untouched since go back to main, newer edits start a new change
+      const notes: string[] = [], reset = new Set<string>();
+      for (const c of [...list]) {
+        if (!c.pr || open.some((o) => o.headRefName === c.branch)) continue;
+        const pr = await this.json(`/repos/${OWNER}/${repo}/pulls/${c.pr}`);
+        list.splice(list.indexOf(c), 1);
+        notes.push(pr.merged ? `"${c.title}" is in main` : `"${c.title}" was closed, its notes are back to main's version`);
+        for (const f of c.files) {
+          holder.delete(f);
+          if (edits.has(f)) { edits.set(f, undefined); baseOf.set(f, await blob(c.tip, f)); } else reset.add(f);
+        }
+      }
+
+      const own = new Set(edits.keys()); // edits made here, as opposed to main merged in below
+
+      // 3. Changes that moved on GitHub (your other device, an edit or a conflict fixed on github.com), and yours
+      //    this device doesn't know yet: their notes come here, merged with any edit made here.
+      for (const o of open) {
+        let c = list.find((x) => x.branch === o.headRefName);
+        if (!c) list.push((c = { branch: o.headRefName, tip: "", base: B, files: [] }));
+        Object.assign(c, { pr: o.number, id: o.id, url: o.url, title: o.title, state: stateOf(o), people: o.assignees.nodes.map((x: any) => x.login) });
+        if (o.headRefOid === c.tip) continue;
+        say(`Downloading "${c.title}"`);
+        await git.fetch({ ...g, dir, singleBranch: true, ref: c.branch, tags: false });
+        const T: string = o.headRefOid, files = [...new Set([...c.files, ...o.files.nodes.map((x: any) => x.path as string), ...(c.hold ?? [])])];
+        for (const f of files) {
+          const base = await blob(c.tip || B, f), theirs = await blob(T, f), mine = edits.has(f) ? await disk(f) : base;
+          holder.set(f, c);
+          if (edits.has(f)) edits.set(f, c);
+          if (theirs === base) continue;
+          if (mine === base) { await this.put(repo, T, f); edits.delete(f); }
+          else if (mine === theirs) edits.delete(f);
+          else if (!(await mergeIn(f, base, T))) conflicts.push(f);
+        }
+        c.base = await this.mergeBase(repo, branch, M, T).catch(() => ""); // "": unknown, GitHub merges it
+        c.tip = T; c.files = files;
+      }
+      if (conflicts.length) await stop("");
+
+      // 3b. Notes moving to a new change (Move to a new change, Collaborate, unticked at Publish): they leave
+      //     their change, which gets them back at its base version, and the new draft takes them as they are here.
+      const dest = new Map<string, Change>(), gone = new Map<Change, string[]>();
+      for (const mv of this.s.moves[repo] ?? []) {
+        let d = list.find((x) => x.branch === mv.branch);
+        for (const f of mv.files) {
+          const c = holder.get(f);
+          if (c && (c === d || !owns(c, me) || !c.base)) continue; // already there; a change you joined keeps its notes
+          if (!c && !edits.has(f) && !mv.hold) continue; // nothing here to move
+          if (!d) list.push((d = { branch: mv.branch, tip: "", base: M, files: [] }));
+          if (mv.hold) d.hold = [...new Set([...(d.hold ?? []), f])];
+          if (c) { gone.set(c, [...(gone.get(c) ?? []), f]); baseOf.set(f, await blob(c.base, f)); holder.delete(f); }
+          else if (!edits.has(f)) baseOf.set(f, await blob(B, f));
+          edits.set(f, undefined);
+          dest.set(f, d);
+        }
+      }
+
+      // 4. Main comes into drafts (a published change is left alone: GitHub merges it, or shows a conflict to
+      //    fix on github.com) and into edits in no change yet. A note fixed by hand already has main's version.
+      const since = async (f: string, base: string | null) =>
+        resolved?.theirs && resolved.files.includes(f) ? blob(resolved.theirs, f) : base;
+      const follow = new Set<Change>();
+      for (const c of list.filter(isDraft)) {
+        if (!c.base || c.base === M) continue; // no known base (history too shallow): GitHub merges it
+        for (const f of c.files) {
+          if (dest.has(f)) continue; // moving out
+          const theirs = await blob(M, f);
+          if (theirs === (await blob(c.base, f))) continue; // main didn't touch this note
+          follow.add(c);
+          edits.set(f, c);
+          const base = await since(f, await blob(c.base, f));
+          if (theirs === base) continue;
+          if ((await disk(f)) === base) await this.put(repo, M, f);
+          else if (!(await mergeIn(f, base, M))) conflicts.push(f);
+        }
+      }
+      for (const [f, c] of edits) {
+        if (c) continue;
+        const base = await since(f, baseOf.get(f) ?? null), theirs = await blob(M, f);
+        if (theirs === base) continue;
+        if ((await disk(f)) === theirs) edits.delete(f); // main already has this edit
+        else if (!(await mergeIn(f, base, M))) conflicts.push(f);
+      }
+      if (conflicts.length) await stop(M);
+
+      // 5. Moved notes go to their new change. Other edits in no change go to your draft (never to a shared
+      //    change, nor one you joined), or start one.
+      for (const [f, d] of dest) edits.set(f, d);
+      if (dest.size) notes.push(`${dest.size} note${dest.size > 1 ? "s" : ""} moved to a new change`);
+      const loose = [...edits].filter(([, c]) => !c).map(([f]) => f);
+      if (loose.length) {
+        let d = list.find((c) => owns(c, me) && isDraft(c) && c.base && !c.hold?.length && !c.people?.length);
+        if (!d) list.push((d = { branch: `change/${me}/${stamp()}`, tip: "", base: M, files: [] }));
+        if (d.base !== M) follow.add(d);
+        for (const f of loose) edits.set(f, d);
+      }
+
+      // 6. Commit and push each change with edits. A change following main is main plus its notes,
+      //    any other is its branch plus the edits.
+      let sent = 0;
+      for (const c of list) {
+        const mine = [...edits].filter(([, x]) => x === c).map(([f]) => f), n = mine.filter((f) => own.has(f)).length;
+        const out = new Set(gone.get(c) ?? []); // notes moving to another change
+        if (!mine.length && !follow.has(c) && !out.size) continue;
+        say(`Sending "${c.title ?? "your change"}"`);
+        const onMain = follow.has(c) || !c.tip, files = [...new Set([...c.files, ...mine])], put: Record<string, string | null> = {};
+        // following main, a moved note simply takes main's version; otherwise its version at the change's base
+        for (const f of onMain ? files.filter((x) => !out.has(x)) : mine) put[f] = await this.store(repo, f);
+        if (!onMain) for (const f of out) put[f] = await blob(c.base, f);
+        const oid = await git.commit({ fs, dir, author, tree: await treeWith(fs, dir, onMain ? M : c.tip, put),
+          parent: !c.tip ? [M] : follow.has(c) ? [c.tip, M] : [c.tip], ref: `refs/heads/${c.branch}`,
+          message: n ? `Obsidian: ${n} file${n > 1 ? "s" : ""} by ${author.name}`
+            : out.size ? `Move ${out.size} note${out.size > 1 ? "s" : ""} to another change`
+            : c.tip ? "Bring main into this change" : `Start a change with ${files.length} note${files.length > 1 ? "s" : ""}`,
+        });
+        const r = await git.push({ ...g, dir, ref: c.branch, remoteRef: `refs/heads/${c.branch}` });
+        if (!r.ok) throw new Error(`GitHub refused the push: ${r.error ?? "unknown"}`);
+        Object.assign(c, { tip: oid, files, base: onMain ? M : c.base });
+        sent += n;
+      }
+      // a draft pull request for each pushed change without one (also retries one that failed before)
+      for (const c of list.filter((x) => x.tip && !x.pr)) {
+        const title = titleOf(c.files);
+        const pr = await this.json(`/repos/${OWNER}/${repo}/pulls`, "POST",
+          { title, head: c.branch, base: branch, draft: true, body: `Proposed in Obsidian by ${me}.` });
+        Object.assign(c, { pr: pr.number, id: pr.node_id, url: pr.html_url, title, state: "Draft" });
+      }
+
+      // 7. A change holds the notes its tip changed from its base (and the ones shared to work on); one of yours
+      //    with none left closes. A change you joined is its owner's to close.
+      for (const c of [...list]) {
+        if (!c.base) continue;
+        const left: string[] = [];
+        for (const f of c.files)
+          if (c.hold?.includes(f) || (await blob(c.tip, f)) !== (await blob(c.base, f))) left.push(f); else reset.add(f);
+        c.files = left;
+        if (left.length || !owns(c, me)) continue;
+        list.splice(list.indexOf(c), 1);
+        if (c.pr) {
+          await this.json(`/repos/${OWNER}/${repo}/pulls/${c.pr}`, "PATCH", { state: "closed" });
+          await this.gh(`/repos/${OWNER}/${repo}/git/refs/heads/${c.branch}`, "DELETE");
+        }
+        notes.push(`"${c.title}" closed, nothing left in it`);
+      }
+
+      // 8. Main's newer notes come in wherever no change holds the note; then the folder shows main M
+      say("Updating notes");
+      const held = new Set(([] as string[]).concat(...list.map((c) => c.files)));
+      for (const f of new Set([...(await changedPaths(fs, dir, B, M)), ...reset])) if (!held.has(f)) await this.put(repo, M, f);
+      await git.writeRef({ fs, dir, ref: `refs/heads/${branch}`, value: M, force: true });
+      this.s.seen[repo] = M;
+      delete this.s.moves[repo];
+      return [sent ? `${sent} change${sent > 1 ? "s" : ""} sent; approval needed before main` : "up to date", ...notes].join(". ");
+    } finally {
+      await this.save();
+    }
+  }
+
+  // Near-live co-authoring over git: while a shared note is open, its change syncs every few seconds.
+  live?: { repo: string; c: Change; f: string; ran: number; ok: number; err?: string; running?: Promise<void> };
+  typed = 0; // last keystroke (ms)
+  liveTick() {
+    const info = this.app.workspace.activeEditor, ed = info?.editor, path = info?.file?.path ?? "";
+    const [repo, ...rest] = path.split("/"), f = rest.join("/");
+    const c = this.s.changes[repo]?.find((x) => x.people?.length && x.files.includes(f));
+    if (!ed || !c || document.hidden) {
+      if (this.live && !this.live.running) { this.live = undefined; this.changed(false); }
+      return;
+    }
+    if (this.live?.c !== c || this.live.f !== f) this.live = { repo, c, f, ran: 0, ok: 0 };
+    const l = this.live, now = Date.now();
+    if (!this.jobs.size) this.statusEl?.setText(`Live: ${f.split("/").pop()} · ${l.err ? `paused: ${l.err}`
+      : l.ok ? `synced ${Math.round((now - l.ok) / 1000)} s ago` : "starting"}`);
+    if (l.running || this.busy.has(repo) || !due(now, this.typed, l.ran)) return;
+    l.ran = now;
+    const here = () => { if (info?.file?.path !== path) throw new Error("the note was closed"); };
+    const doc: Doc = {
+      read: () => (here(), ed.getValue()),
+      write: (was, next) => { here(); const e = smallestEdit(was, next); ed.replaceRange(e.text, ed.offsetToPos(e.from), ed.offsetToPos(e.to)); },
+    };
+    l.running = this.liveSync(repo, c, f, doc)
+      .then((r) => {
+        if (r === "ok") { l.ok = Date.now(); l.err = undefined; }
+        if (r === "conflict") { l.err = "conflict to fix"; this.resolve(repo); }
+      }, (e) => { l.err = e.message; })
+      .finally(() => { l.running = undefined; });
+  }
+
+  // One round for one change: its branch's newest text comes in (merged word by word with what is here), edits
+  // here go out. No main, no other changes. A refused push (someone pushed first) is retried up to 3 times.
+  async liveSync(repo: string, c: Change, docPath = "", doc?: Doc): Promise<"ok" | "conflict" | "busy"> {
+    if (this.busy.has(repo)) return "busy";
+    this.busy.add(repo);
+    try {
+      const g = this.g, fs = g.fs, dir = repo, a = this.app.vault.adapter, author = this.author;
+      const text = (oid: string, f: string) => git.readBlob({ fs, dir, oid, filepath: f }).then((b) => new TextDecoder().decode(b.blob), () => null);
+      const disk = (f: string): Doc => ({ read: () => a.read(`${repo}/${f}`), write: (_, t) => a.write(`${repo}/${f}`, t) });
+      const read = async (f: string): Promise<[Doc, string] | null> => {
+        if (doc && f === docPath) try { return [doc, await doc.read()]; } catch { /* closed meanwhile: use the file */ }
+        return (await a.exists(`${repo}/${f}`)) ? [disk(f), await a.read(`${repo}/${f}`)] : null;
+      };
+      for (let round = 1; ; round++) {
+        await git.fetch({ ...g, dir, singleBranch: true, ref: c.branch, tags: false });
+        const T = await git.resolveRef({ fs, dir, ref: `refs/remotes/origin/${c.branch}` });
+        const who = (await git.readCommit({ fs, dir, oid: T })).commit.author.name;
+        const plan: { f: string; d: Doc; cur: string; next: string }[] = [], put: Record<string, string | null> = {};
+        for (const f of c.files) {
+          const here = await read(f), base = await text(c.tip, f), theirs = await text(T, f);
+          if (!here || base === null || theirs === null) continue; // ponytail: adds and deletes wait for the full Sync
+          const [d, cur] = here;
+          if (cur.includes("<<<<<<<")) return "conflict";
+          const m = cur === base ? { text: theirs, clean: true } : theirs === base ? { text: cur, clean: true } : merge3(base, cur, theirs, who);
+          if (!m.clean) { // the same word changed here and there: markers, then the conflict view
+            await d.write(cur, m.text);
+            c.tip = T;
+            this.s.merging[repo] = { theirs: "", files: [f] };
+            return "conflict";
+          }
+          if (m.text !== theirs) put[f] = await git.writeBlob({ fs, dir, blob: new TextEncoder().encode(m.text) });
+          plan.push({ f, d, cur, next: m.text });
+        }
+        let tip = T;
+        if (Object.keys(put).length) {
+          tip = await git.commit({ fs, dir, author, tree: await treeWith(fs, dir, T, put), parent: [T], ref: `refs/heads/${c.branch}`,
+            message: `Obsidian (live): ${Object.keys(put).length} file${Object.keys(put).length > 1 ? "s" : ""} by ${author.name}` });
+          const r = await git.push({ ...g, dir, ref: c.branch, remoteRef: `refs/heads/${c.branch}` }).catch((e: any) => ({ ok: false, error: e.message }));
+          if (!r.ok) {
+            if (round < 3) continue;
+            throw new Error(`GitHub refused the push 3 times: ${(r as any).error ?? "unknown"}`);
+          }
+        }
+        c.tip = tip;
+        let clean = true;
+        for (const x of plan) if (x.next !== x.cur) {
+          // typed meanwhile? applyText merges instead of overwriting; a closed note gets it on disk
+          const ok = await applyText(x.d, x.cur, x.next).catch(async () => applyText(disk(x.f), x.cur, x.next));
+          if (!ok) { clean = false; this.s.merging[repo] = { theirs: "", files: [x.f] }; }
+        }
+        return clean ? "ok" : "conflict";
+      }
+    } finally {
+      this.busy.delete(repo);
+      await this.save();
+    }
+  }
+
+  // Where a change branched from main. GitHub knows; a shallow copy may not have that commit yet, so
+  // download main's history back to it.
+  async mergeBase(repo: string, branch: string, main: string, tip: string) {
+    const { fs } = this.g, has = (oid: string) => git.readCommit({ fs, dir: repo, oid }).then(() => true, () => false);
+    const cmp = await this.json(`/repos/${OWNER}/${repo}/compare/${main}...${tip}`), mb: string = cmp.merge_base_commit.sha;
+    if (!(await has(mb))) await git.fetch({ ...this.g, dir: repo, singleBranch: true, ref: branch, tags: false, depth: cmp.behind_by + 1, relative: true });
+    return (await has(mb)) ? mb : "";
+  }
+
+  // An edit here as a git blob (null: the note was deleted).
+  async store(repo: string, f: string) {
+    const a = this.app.vault.adapter, x = `${repo}/${f}`;
+    if (!(await a.exists(x))) return null;
+    return git.writeBlob({ fs: this.g.fs, dir: repo, blob: new Uint8Array(await a.readBinary(x)) });
   }
 
   // Turn an existing folder (e.g. pulled by 0.4.0 without git) into a git repo in place. Never overwrites
@@ -410,6 +930,96 @@ export const pick = (text: string, picks: Pick[]) => {
   let i = 0;
   return text.replace(HUNK, (_, o: string, t: string) => { const k = picks[i++]; return k === "ours" ? o : k === "theirs" ? t : o + t; });
 };
+
+const isDraft = (c: Change) => !c.state || c.state === "Draft";
+const owns = (c: Change, login: string) => c.branch.startsWith(`change/${login}/`);
+export const changeLink = (repo: string, branch: string, file: string) =>
+  `obsidian://github-connect?repo=${encodeURIComponent(repo)}&change=${encodeURIComponent(branch)}&file=${encodeURIComponent(file)}`;
+export const ruleText = (p: any) => {
+  const n = p.required_approving_review_count ?? 0;
+  return n ? `Needs ${n} approval${n > 1 ? "s" : ""}${p.require_code_owner_review ? " from code owners" : ""}` : "Needs no approval";
+};
+// Near-live timing: 3 s after typing stops, at least every 10 s while it goes on, every 10 s when idle.
+export const due = (now: number, typed: number, ran: number) =>
+  typed > ran ? now - typed >= 3000 || now - ran >= 10_000 : now - ran >= 10_000;
+// The one replacement that turns a into b: common start and end kept, so a cursor outside it stays put.
+export function smallestEdit(a: string, b: string) {
+  let i = 0, j = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  while (j < a.length - i && j < b.length - i && a[a.length - 1 - j] === b[b.length - 1 - j]) j++;
+  return { from: i, to: a.length - j, text: b.slice(i, b.length - j) };
+}
+// Put `next` (computed from `was`) into a doc. If the doc changed since `was` (typing), merge rather than
+// overwrite. False: the same word changed both ways; the doc gets conflict markers.
+export async function applyText(d: Doc, was: string, next: string) {
+  const now = await d.read();
+  const m = now === was ? { text: next, clean: true } : merge3(was, now, next, "GitHub");
+  if (m.text !== now) await d.write(now, m.text);
+  return m.clean;
+}
+const stamp = () => new Date().toISOString().slice(0, 16).replace(/\D/g, "") + "-" + Math.random().toString(36).slice(2, 6);
+export const titleOf = (files: string[]) => {
+  const n = files[0].split("/").pop()!.replace(/\.md$/, "");
+  return files.length > 1 ? `${n} and ${files.length - 1} more` : n;
+};
+const stateOf = (o: any) => o.isDraft ? "Draft" : o.mergeable === "CONFLICTING" ? "Conflicts with main"
+  : o.reviewDecision === "CHANGES_REQUESTED" ? "Changes requested" : o.reviewDecision === "APPROVED" ? "Approved" : "In review";
+
+// 3-way merge of one note, line by line, then word by word inside lines both sides changed. Conflicts get the
+// markers the conflict view reads.
+export function merge3(base: string, ours: string, theirs: string, who: string) {
+  const lines = (s: string) => s.match(/^.*(\n|$)/gm)!.filter((l) => l !== "");
+  const side = (ls: string[]) => { const s = ls.join(""); return s && !s.endsWith("\n") ? `${s}\n` : s; };
+  let text = "", clean = true;
+  const words = (ls: string[]) => ls.join("").split(/(\s+)/).filter((w) => w);
+  for (const r of diff3Merge(lines(ours), lines(base), lines(theirs))) {
+    if (r.ok) { text += r.ok.join(""); continue; }
+    // same lines changed both ways: merge those lines word by word; markers only if the same word changed
+    const w = diff3Merge(words(r.conflict.a), words(r.conflict.o), words(r.conflict.b));
+    if (w.every((x: any) => x.ok)) { text += w.map((x: any) => x.ok.join("")).join(""); continue; }
+    clean = false;
+    text += `<<<<<<< Yours\n${side(r.conflict.a)}=======\n${side(r.conflict.b)}>>>>>>> GitHub (last sync by ${who})\n`;
+  }
+  return { text, clean };
+}
+
+// The tree of commit `base` with some files replaced (blob oid) or removed (null). Modes are kept, so an
+// executable script stays executable.
+export async function treeWith(fs: any, dir: string, base: string | undefined, edits: Record<string, string | null>): Promise<string> {
+  const t = new Map((base ? (await git.readTree({ fs, dir, oid: base })).tree : []).map((e) => [e.path, e]));
+  const sub: Record<string, Record<string, string | null>> = {};
+  for (const [p, oid] of Object.entries(edits)) {
+    const i = p.indexOf("/");
+    if (i >= 0) (sub[p.slice(0, i)] ??= {})[p.slice(i + 1)] = oid;
+    else if (oid) t.set(p, { mode: t.get(p)?.mode ?? "100644", path: p, oid, type: "blob" });
+    else t.delete(p);
+  }
+  for (const [d, e] of Object.entries(sub)) {
+    const old = t.get(d), oid = await treeWith(fs, dir, old?.type === "tree" ? old.oid : undefined, e);
+    if ((await git.readTree({ fs, dir, oid })).tree.length) t.set(d, { mode: "040000", path: d, oid, type: "tree" });
+    else t.delete(d); // folder left empty
+  }
+  return git.writeTree({ fs, dir, tree: [...t.values()] });
+}
+
+// The folders a file goes in, made one level at a time (the adapter's mkdir isn't documented as recursive).
+async function mkdirs(a: DataAdapter, file: string) {
+  const parts = file.split("/").slice(0, -1);
+  for (let i = 1; i <= parts.length; i++) {
+    const d = parts.slice(0, i).join("/");
+    if (!(await a.exists(d))) await a.mkdir(d);
+  }
+}
+
+// Files that differ between two commits.
+async function changedPaths(fs: any, dir: string, a: string, b: string): Promise<string[]> {
+  if (a === b) return [];
+  return git.walk({ fs, dir, trees: [git.TREE({ ref: a }), git.TREE({ ref: b })], map: async (f, [x, y]) => {
+    if ((await x?.oid()) === (await y?.oid())) return null; // same file or same folder: skip it
+    if ((await x?.type()) === "tree" || (await y?.type()) === "tree") return undefined; // look inside
+    return f;
+  } });
+}
 
 // git add -A; returns how many files changed since the last commit.
 async function stageAll(fs: ReturnType<typeof vaultFs>, dir: string) {
@@ -550,6 +1160,12 @@ class VaultsView extends ItemView {
     if (id !== this.gen) return;
     el.empty();
     this.rows.clear();
+    if (p.inbox.length) {
+      el.createEl("h6", { text: "Waiting for your approval" });
+      for (const x of p.inbox) new Setting(el).setName(x.title).setDesc(`${x.repo} · by ${x.by}`)
+        .addButton((b) => b.setButtonText("Review").setCta().onClick(() => new ReviewModal(p, x).open()));
+      el.createEl("h6", { text: "Vaults" });
+    }
     if (!info.length) el.createEl("p", { text: "No vaults yet. Ask an org owner to add the app to a repo." });
     for (const { name, here, folder } of info) {
       const row = new Setting(el).setName(name), job = p.jobs.get(name), m = p.s.merging[name];
@@ -568,6 +1184,17 @@ class VaultsView extends ItemView {
         b.setButtonText(job ? "Working…" : here ? "Sync" : folder ? "Link" : "Pull").setDisabled(!!job).onClick(() => p.run(name));
         if (!here && !folder && !job) b.setCta();
       });
+      for (const c of p.s.changes[name] ?? []) {
+        const n = c.files.length, conflict = c.state === "Conflicts with main", own = owns(c, p.s.login);
+        const who = own ? (c.people?.length ? ` · with ${c.people.join(", ")}` : "") : ` · ${c.branch.split("/")[1]}'s change, you joined`;
+        const r = new Setting(el).setName(`↳ ${c.title ?? "Your change"}`)
+          .setDesc(`${c.state ?? "Not sent yet"} · ${n} note${n === 1 ? "" : "s"}${who}${isDraft(c) && own && !c.people?.length ? " · only you see it until you publish" : ""}`);
+        if (c.pr && isDraft(c) && !job) r.addButton((b) => b.setButtonText("Publish").setCta().onClick(() => new PublishModal(p, name, c).open()));
+        if (c.pr) r.addButton((b) => b.setButtonText("Copy link").onClick(() =>
+          navigator.clipboard.writeText(changeLink(name, c.branch, c.hold?.[0] ?? c.files[0] ?? "")).then(() => new Notice("Change link copied"))));
+        if (!own && !job) r.addButton((b) => b.setButtonText("Leave").onClick(() => p.leave(name, c).catch((e) => new Notice(`${name}: ${e.message}`))));
+        if (c.url) r.addButton((b) => b.setButtonText(conflict ? "Fix on GitHub" : "GitHub").onClick(() => window.open(conflict ? `${c.url}/conflicts` : c.url)));
+      }
     }
     new Setting(el).setName("Shareable links")
       .setDesc("Copy Obsidian URL leaves out the vault name, so the link opens for everyone, whatever they named their vault.")
@@ -595,6 +1222,95 @@ class Tab extends PluginSettingTab {
       .setDesc(`The app only reaches ${OWNER} repos it is installed on. Org owners pick them here.`)
       .addButton((b) => b.setButtonText("Manage").onClick(() =>
         window.open(`https://github.com/organizations/${OWNER}/settings/installations`)));
+  }
+}
+
+// Publish a draft change: title, why, the notes in it. Then it waits for an approver.
+class PublishModal extends Modal {
+  constructor(private p: GitHubConnect, private repo: string, private c: Change) { super(p.app); }
+  onClose() { this.contentEl.empty(); }
+  async onOpen() {
+    const { p, repo, c } = this, el = this.contentEl;
+    let title = c.title ?? "", why = "";
+    this.setTitle("Publish for approval");
+    new Setting(el).setName("Title").addText((t) => t.setValue(title).onChange((v) => (title = v)));
+    new Setting(el).setName("Why").setDesc("Optional: what the approver should know.").addTextArea((t) => t.onChange((v) => (why = v)));
+    const st = await p.statuses(repo, c), keep = new Set(st.map(([f]) => f)), n = (x: string) => st.filter(([, y]) => y === x).length;
+    el.createEl("p", { text: `Added ${n("Added")} · Edited ${n("Edited")} · Deleted ${n("Deleted")}` });
+    const warn = (text: string) => { el.createEl("p", { text, cls: "mod-warning" }); };
+    if (n("Deleted")) warn("This deletes notes from main once approved.");
+    if (st.length > 20) warn(`${st.length} notes is a lot to approve at once. Untick some: they go to a new draft to publish later.`);
+    const rule = await p.approvalRule(repo);
+    if (rule) el.createEl("p", { text: rule, cls: "setting-item-description" });
+    let send: HTMLButtonElement;
+    const list = el.createDiv();
+    list.style.cssText = "max-height:40vh;overflow:auto";
+    for (const [f, x] of st) { // unticked notes leave this change for a new draft
+      const row = list.createEl("label"), box = row.createEl("input", { type: "checkbox" });
+      row.style.display = "block";
+      box.checked = true;
+      box.onchange = () => { box.checked ? keep.add(f) : keep.delete(f); send.disabled = !keep.size; };
+      row.appendText(` ${x}: ${f}`);
+    }
+    new Setting(el).addButton((b) => {
+      send = b.buttonEl;
+      b.setButtonText("Publish").setCta().onClick(async () => {
+        b.setDisabled(true).setButtonText("Publishing…");
+        try { new Notice(`${repo}: ${await p.publish(repo, c, title.trim() || c.title!, why.trim(), st.map(([f]) => f).filter((f) => !keep.has(f)))}`); this.close(); }
+        catch (e: any) { new Notice(`${repo}: ${e.message}`, 15000); b.setDisabled(false).setButtonText("Publish"); }
+      });
+    });
+  }
+}
+
+// One change waiting for your approval: what it adds, edits and deletes, as GitHub's diff. Approve or ask for changes.
+class ReviewModal extends Modal {
+  constructor(private p: GitHubConnect, private x: Ask) { super(p.app); }
+  onClose() { this.contentEl.empty(); }
+  async onOpen() {
+    const { p, x } = this, el = this.contentEl, api = `/repos/${OWNER}/${x.repo}/pulls/${x.number}`;
+    this.modalEl.style.width = "min(900px, 95vw)";
+    this.setTitle(x.title);
+    el.createDiv({ cls: "setting-item-description", text: `${x.repo} · by ${x.by}` });
+    let pr: any, files: any[];
+    try { [pr, files] = await Promise.all([p.json(api), p.json(`${api}/files?per_page=100`)]); }
+    catch (e: any) { el.createEl("p", { text: `Could not load it: ${e.message}` }); return; }
+    if (pr.body) el.createEl("p", { text: pr.body });
+    const n = (...st: string[]) => files.filter((f) => st.includes(f.status)).length;
+    el.createEl("p", { text: `Added ${n("added")} · Edited ${n("modified", "renamed", "changed")} · Deleted ${n("removed")}` });
+    const box = el.createDiv();
+    box.style.cssText = "max-height:55vh;overflow:auto;border:1px solid var(--background-modifier-border);border-radius:6px;" +
+      "font-family:var(--font-monospace);font-size:var(--font-ui-small);line-height:1.6";
+    const tint = (c: string) => `rgba(var(--color-${c}-rgb),0.14)`;
+    const word: Record<string, string> = { added: "Added", removed: "Deleted", renamed: "Renamed" };
+    for (const f of files) {
+      const head = box.createDiv({ text: `${word[f.status] ?? "Edited"}: ${f.filename}` });
+      head.style.cssText = "padding:3px 12px;background:var(--background-secondary);font-family:var(--font-interface);font-weight:600";
+      // ponytail: GitHub leaves out the diff of very large or binary files; those show a pointer to GitHub
+      for (const l of (f.patch ?? "(no preview here: open it on GitHub)").split("\n")) {
+        const d = box.createDiv({ text: l || " " });
+        d.style.cssText = `white-space:pre-wrap;padding:0 12px;background:${l[0] === "+" ? tint("green") : l[0] === "-" ? tint("red") : ""}` +
+          (l.startsWith("@@") ? ";color:var(--text-faint)" : "");
+      }
+    }
+    if (files.length >= 100) el.createEl("p", { text: "Showing the first 100 files. Open on GitHub for the rest." });
+    let comment = "";
+    new Setting(el).setName("Comment").setDesc("Needed to ask for changes.").addTextArea((t) => t.onChange((v) => (comment = v)));
+    const review = (event: string) => async () => {
+      if (event === "REQUEST_CHANGES" && !comment.trim()) return new Notice("Say what should change");
+      try {
+        await p.json(`${api}/reviews`, "POST", { event, body: comment.trim() || undefined });
+        // auto-merge off in this repo: merge now (GitHub refuses if more approvals are needed)
+        if (event === "APPROVE" && !pr.auto_merge) await p.json(`${api}/merge`, "PUT", { merge_method: "squash" }).catch(() => {});
+        new Notice(event === "APPROVE" ? `Approved: ${x.title}` : `Asked for changes: ${x.title}`);
+        this.close();
+        p.checkInbox();
+      } catch (e: any) { new Notice(`GitHub: ${e.message}`, 15000); }
+    };
+    new Setting(el)
+      .addButton((b) => b.setButtonText("Open on GitHub").onClick(() => window.open(x.url)))
+      .addButton((b) => b.setButtonText("Ask for changes").onClick(review("REQUEST_CHANGES")))
+      .addButton((b) => b.setButtonText("Approve").setCta().onClick(review("APPROVE")));
   }
 }
 

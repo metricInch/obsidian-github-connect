@@ -12,11 +12,12 @@ const stub = `
 export class Plugin { constructor(app) { this.app = app } async loadData() { return {} } async saveData() {} }
 export class PluginSettingTab {} export class Setting {} export class ItemView {}
 export class Notice { hide() {} }
-export class Modal {} export class Component {} export const MarkdownRenderer = {};
+export class Modal {} export class Component {} export class MarkdownView {} export class TFile {} export const MarkdownRenderer = {};
 export const normalizePath = (x) => x.split("/").filter(Boolean).join("/") || "/";
 // Local git server goes over real HTTP; everything else to the fake GitHub API.
 export async function requestUrl(o) {
   if (!o.url.startsWith("http://127.0.0.1")) return globalThis.github(o);
+  await globalThis.beforeGit?.(o);
   const r = await fetch(o.url, { method: o.method, headers: o.headers, body: o.body });
   return { status: r.status, headers: Object.fromEntries(r.headers), arrayBuffer: await r.arrayBuffer() };
 }`;
@@ -25,7 +26,7 @@ const out = await build({ entryPoints: ["main.ts"], bundle: true, write: false, 
     b.onResolve({ filter: /^obsidian$/ }, () => ({ path: "obsidian", namespace: "stub" }));
     b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({ contents: stub, loader: "js" }));
   } }] });
-const { default: GitHubConnect, vaultlessUrl, dropVault, hunks, parts, pick } = await import("data:text/javascript;base64," + Buffer.from(out.outputFiles[0].text).toString("base64"));
+const { default: GitHubConnect, vaultlessUrl, dropVault, hunks, parts, pick, merge3, titleOf, changeLink, ruleText, due, smallestEdit, applyText } = await import("data:text/javascript;base64," + Buffer.from(out.outputFiles[0].text).toString("base64"));
 
 function setup(refreshWorks = true) {
   const secrets = new Map();
@@ -90,6 +91,49 @@ console.log("ok: vaults");
 }
 console.log("ok: conflict picker");
 
+{ // 3-way merge of one note: both sides kept when apart, markers when on the same line, same edit is no conflict
+  assert.deepEqual(merge3("a\nb\nc\n", "A\nb\nc\n", "a\nb\nC\n", "z"), { text: "A\nb\nC\n", clean: true });
+  assert.deepEqual(merge3("a\nb\n", "a\nX\n", "a\nX\n", "z"), { text: "a\nX\n", clean: true });
+  const m = merge3("a\nb", "a\nmine", "a\ntheirs", "zoe");
+  assert.equal(m.clean, false);
+  assert.equal(m.text, "a\n<<<<<<< Yours\nmine\n=======\ntheirs\n>>>>>>> GitHub (last sync by zoe)\n");
+  assert.deepEqual(hunks(m.text), [{ ours: "mine\n", theirs: "theirs\n", label: "GitHub (last sync by zoe)" }]);
+  assert.equal(titleOf(["notes/pricing.md"]), "pricing");
+  assert.equal(titleOf(["a.md", "b/c.md", "d.png"]), "a and 2 more");
+}
+console.log("ok: merge3, change titles");
+
+{ // word-level merge: same line, different words merge; the same word changed both ways conflicts
+  assert.deepEqual(merge3("the cat sat\n", "the dog sat\n", "the cat stood\n", "z"), { text: "the dog stood\n", clean: true });
+  assert.equal(merge3("a b c\n", "a X c\n", "a Y c\n", "z").clean, false);
+  // smallest edit: common start and end kept
+  assert.deepEqual(smallestEdit("hello world", "hello there world"), { from: 6, to: 6, text: "there " });
+  assert.deepEqual(smallestEdit("abc", "abc"), { from: 3, to: 3, text: "" });
+  assert.deepEqual(smallestEdit("aXc", "aYYc"), { from: 1, to: 2, text: "YY" });
+  assert.deepEqual(smallestEdit("aa", "a"), { from: 1, to: 2, text: "" });
+  // applyText: incoming text goes in; typing since then is merged, not overwritten
+  const doc = (t) => ({ t, read() { return this.t; }, write(now, next) { const e = smallestEdit(now, next); this.t = this.t.slice(0, e.from) + e.text + this.t.slice(e.to); } });
+  const d1 = doc("one two\nthree\n");
+  assert.equal(await applyText(d1, "one two\nthree\n", "one TWO\nthree\n"), true);
+  assert.equal(d1.t, "one TWO\nthree\n");
+  const d2 = doc("one two\nthree four\n"); // typed " four" after the round read "one two\nthree\n"
+  assert.equal(await applyText(d2, "one two\nthree\n", "ONE two\nthree\n"), true);
+  assert.equal(d2.t, "ONE two\nthree four\n");
+  const d3 = doc("one mine\n");
+  assert.equal(await applyText(d3, "one two\n", "one theirs\n"), false);
+  assert.match(d3.t, /<<<<<<< Yours\none mine\n=======\none theirs\n>>>>>>>/);
+  // live timing: 3 s after typing stops, at most 10 s apart while typing, every 10 s when idle
+  assert.equal(due(10_000, 9_000, 0), true, "idle 10 s since the last round");
+  assert.equal(due(5_000, 4_000, 3_000), false, "typing, paused 1 s");
+  assert.equal(due(7_000, 4_000, 3_000), true, "typing paused 3 s");
+  assert.equal(due(13_000, 12_500, 3_000), true, "typing for 10 s");
+  assert.equal(due(8_000, 1_000, 3_000), false, "idle, 5 s since the last round");
+  assert.equal(changeLink("Vault", "change/ann/1", "a b/c.md"), "obsidian://github-connect?repo=Vault&change=change%2Fann%2F1&file=a%20b%2Fc.md");
+  assert.equal(ruleText({ required_approving_review_count: 2 }), "Needs 2 approvals");
+  assert.equal(ruleText({ required_approving_review_count: 1, require_code_owner_review: true }), "Needs 1 approval from code owners");
+}
+console.log("ok: word merge, smallest edit, applyText, live timing, change link, rule text");
+
 
 // ---- git sync, end to end: two devices against a local `git http-backend` ----
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ghc-"));
@@ -144,15 +188,69 @@ function adapter(root) {
     remove: async (x) => fsp.unlink(P(x)),
   };
 }
-function device(name) {
+function device(name, login = name) {
   const root = path.join(tmp, name), secrets = new Map([["github-connect-token", "t"]]);
-  const p = new GitHubConnect({ vault: { adapter: adapter(root) }, secretStorage: { getSecret: (k) => secrets.get(k) ?? null, setSecret: (k, v) => secrets.set(k, v) } });
-  p.s = { login: name, id: 1, expires: 0, synced: {}, merging: {} };
+  const opened = [];
+  const p = new GitHubConnect({ vault: { adapter: adapter(root) }, secretStorage: { getSecret: (k) => secrets.get(k) ?? null, setSecret: (k, v) => secrets.set(k, v) },
+    workspace: { getActiveViewOfType: () => null, openLinkText: async (x) => opened.push(x) } });
+  p.s = { login, id: 1, expires: 0, synced: {}, merging: {}, changes: {}, seen: {}, moves: {} };
+  p.opened = opened;
   p.base = `http://127.0.0.1:${server.address().port}`;
   const file = (f) => path.join(root, "vault1", f);
   return { p, root, file, read: (f) => fs.readFileSync(file(f), "utf8"), write: (f, t) => fs.writeFileSync(file(f), t),
     sync: () => p.sync("vault1", () => {}) };
 }
+// Fake GitHub API: branch rules ("gov" is governed), pull requests over the local repos, GraphQL.
+const bareOf = (repo) => path.join(srv, "IsometriaInternal", `${repo}.git`);
+const prs = [], fail = { graphql: 0 }, governedRepos = new Set(["gov"]);
+const ok = (json) => ({ status: 200, json });
+globalThis.github = async ({ url, method = "GET", body }) => {
+  const p = new URL(url).pathname, b = body ? JSON.parse(body) : {};
+  let m;
+  if ((m = p.match(/^\/repos\/IsometriaInternal\/([^/]+)\/rules\/branches\/main$/))) return ok(governedRepos.has(m[1]) ? [{ type: "pull_request", parameters: { required_approving_review_count: 1, require_code_owner_review: true } }] : []);
+  if (p === "/graphql") {
+    if (fail.graphql && fail.graphql--) return { status: 502, json: { message: "Bad gateway" } };
+    const pr = prs.find((x) => x.node_id === b.variables.id);
+    if (b.query.includes("markPullRequestReadyForReview")) { pr.draft = false; return ok({ data: {} }); }
+    if (b.query.includes("enablePullRequestAutoMerge")) { pr.auto = true; return ok({ data: {} }); }
+    const nodes = prs.filter((x) => x.state === "open" && x.repo === b.variables.r).map((x) => ({
+      id: x.node_id, number: x.number, title: x.title, url: `https://github.com/pr/${x.number}`, isDraft: x.draft,
+      reviewDecision: null, mergeable: "MERGEABLE", headRefName: x.head, headRefOid: sh(`git -C ${bareOf(x.repo)} rev-parse ${x.head}`),
+      files: { nodes: sh(`git -C ${bareOf(x.repo)} diff --name-only main...${x.head}`).split("\n").filter(Boolean).map((path) => ({ path })) },
+      assignees: { nodes: x.assignees.map((login) => ({ login })) } }));
+    return ok({ data: { repository: { pullRequests: { nodes } } } });
+  }
+  if ((m = p.match(/^\/repos\/IsometriaInternal\/([^/]+)\/pulls$/)) && method === "POST") {
+    const x = { ...b, repo: m[1], number: prs.length + 1, node_id: `PR${prs.length + 1}`, state: "open", merged: false, assignees: [] };
+    prs.push(x);
+    return ok({ number: x.number, node_id: x.node_id, html_url: `https://github.com/pr/${x.number}` });
+  }
+  if ((m = p.match(/^\/repos\/IsometriaInternal\/([^/]+)\/pulls$/)) && method === "GET") {
+    const head = decodeURIComponent(new URL(url).searchParams.get("head")).split(":")[1];
+    return ok(prs.filter((x) => x.repo === m[1] && x.state === "open" && x.head === head)
+      .map((x) => ({ number: x.number, assignees: x.assignees.map((login) => ({ login })) })));
+  }
+  if ((m = p.match(/^\/repos\/IsometriaInternal\/[^/]+\/issues\/(\d+)\/assignees$/))) {
+    const x = prs[m[1] - 1];
+    x.assignees = method === "POST" ? [...new Set([...x.assignees, ...b.assignees])] : x.assignees.filter((a) => !b.assignees.includes(a));
+    return ok({ assignees: x.assignees.map((login) => ({ login })) });
+  }
+  if ((m = p.match(/^\/repos\/IsometriaInternal\/([^/]+)\/compare\/(\w+)\.\.\.(\w+)$/))) {
+    const sha = sh(`git -C ${bareOf(m[1])} merge-base ${m[2]} ${m[3]}`);
+    return ok({ merge_base_commit: { sha }, behind_by: +sh(`git -C ${bareOf(m[1])} rev-list --count ${sha}..${m[2]}`) });
+  }
+  if ((m = p.match(/^\/repos\/IsometriaInternal\/[^/]+\/pulls\/(\d+)$/))) {
+    const x = prs[m[1] - 1];
+    if (method === "PATCH") Object.assign(x, b);
+    return ok({ merged: x.merged, state: x.state, auto_merge: null });
+  }
+  if ((m = p.match(/^\/repos\/IsometriaInternal\/([^/]+)\/git\/refs\/heads\/(.+)$/)) && method === "DELETE") {
+    sh(`git -C ${bareOf(m[1])} branch -D ${m[2]}`);
+    return { status: 204 };
+  }
+  return { status: 404, json: { message: `fake GitHub has no ${method} ${p}` } };
+};
+
 const A = device("alice"), B = device("bob"), log = () => sh(`git -C ${bare} log --format=%an:%s main`).split("\n");
 
 try {
@@ -303,6 +401,257 @@ try {
   assert.equal(dropVault("obsidian://open?file=a&vault=x"), "obsidian://open?file=a");
   assert.equal(dropVault("obsidian://open?file=a"), "obsidian://open?file=a");
   console.log("ok: vault-less link");
+
+  // ---- governed vault: Sync never touches main; edits go to changes (branch + draft PR) ----
+  const gov = bareOf("gov"), gsh = (cmd) => sh(`cd sg && ${cmd}`), main = () => sh(`git -C ${gov} rev-parse main`);
+  sh(`git init -q --bare -b main ${gov} && git -C ${gov} config http.receivepack true`);
+  sh(`rm -rf sg && git init -q -b main sg && cd sg && git config user.email s@x && git config user.name bot && ` +
+     `printf 'one\\ntwo\\nthree\\n' > n1.md && echo a > old.md && echo b > n2.md && mkdir -p sub && echo c > sub/deep.md && ` +
+     `printf 'echo hi\\n' > run.sh && chmod +x run.sh && git add -A && git commit -qm c1 && git remote add origin ${gov} && git push -q origin main`);
+  const devG = (name, login) => {
+    const d = device(name, login), f = (x) => path.join(d.root, "gov", x);
+    return { ...d, f, read: (x) => fs.readFileSync(f(x), "utf8"), write: (x, t) => fs.writeFileSync(f(x), t), sync: () => d.p.sync("gov", () => {}),
+      mine: () => d.p.s.changes.gov ?? [] };
+  };
+  const ann = devG("ann"), ben = devG("ben"), phone = devG("ann-phone", "ann");
+  assert.equal(await ann.sync(), "pulled");
+  assert.equal(await ben.sync(), "pulled");
+  assert.equal(await ann.sync(), "up to date");
+
+  // Ann edits, adds, deletes: all of it goes to her draft change, main stays as it was
+  const m0 = main();
+  fs.mkdirSync(ann.f("deep/er"), { recursive: true }); ann.write("deep/er/x.md", "x\n");
+  ann.write("n1.md", "ONE\ntwo\nthree\n"); ann.write("new.md", "hi\n"); fs.unlinkSync(ann.f("old.md")); ann.write("run.sh", "echo ann\n");
+  assert.match(await ann.sync(), /^5 changes sent; approval needed before main$/);
+  assert.equal(main(), m0, "main untouched");
+  const [c1] = ann.mine();
+  assert.match(c1.branch, /^change\/ann\/\d{12}-\w+$/);
+  assert.deepEqual(prs[0], { title: "x and 4 more", head: c1.branch, base: "main", draft: true, body: "Proposed in Obsidian by ann.",
+    repo: "gov", number: 1, node_id: "PR1", state: "open", merged: false, assignees: [] });
+  assert.equal(sh(`git -C ${gov} show ${c1.branch}:n1.md`), "ONE\ntwo\nthree");
+  assert.throws(() => sh(`git -C ${gov} show ${c1.branch}:old.md`), "deletion is in the change");
+  assert.match(sh(`git -C ${gov} ls-tree ${c1.branch} run.sh`), /^100755 /, "executable bit kept");
+  assert.equal(ann.read("new.md"), "hi\n", "her edits stay in her folder");
+  assert.equal(await ann.sync(), "up to date");
+
+  // Ben's edit is his own change; Ann's folder doesn't get it (not in main). His first pull request
+  // fails (the app lacks the permission): the branch is pushed, and the next Sync opens it.
+  ben.write("n2.md", "ben\n");
+  const post = globalThis.github;
+  globalThis.github = async (o) => o.method === "POST" && o.url.endsWith("/pulls")
+    ? { status: 403, json: { message: "Resource not accessible by integration" } } : post(o);
+  await assert.rejects(ben.sync(), /needs the Pull requests permission/);
+  globalThis.github = post;
+  assert.equal(await ben.sync(), "up to date");
+  assert.equal(prs[1].head, ben.mine()[0].branch);
+  assert.equal(sh(`git -C ${gov} show ${prs[1].head}:n2.md`), "ben");
+  await ann.sync();
+  assert.equal(ann.read("n2.md"), "b\n");
+
+  // a bot pushes to main: notes no change holds update; a note her draft holds gets main's edit merged in
+  gsh(`printf 'one\\ntwo\\n3\\n' > n1.md && echo c2 > sub/deep.md && git commit -qam bot && git push -q origin main`);
+  assert.equal(await ann.sync(), "up to date");
+  assert.equal(ann.read("sub/deep.md"), "c2\n");
+  assert.equal(ann.read("n1.md"), "ONE\ntwo\n3\n");
+  assert.equal(sh(`git -C ${gov} show ${c1.branch}:n1.md`), "ONE\ntwo\n3");
+  assert.equal(sh(`git -C ${gov} log -1 --format=%p ${c1.branch}`).split(" ").length, 2, "draft brought up to date with main by a merge");
+  assert.equal(sh(`git -C ${gov} diff --name-only main...${c1.branch}`), "deep/er/x.md\nn1.md\nnew.md\nold.md\nrun.sh", "PR shows only her notes");
+
+  // an interrupted Sync (GitHub down after the download) must not take main's newer notes for edits here
+  gsh(`echo c3 > sub/deep.md && git commit -qam bot2 && git push -q origin main`);
+  fail.graphql = 1;
+  await assert.rejects(ann.sync(), /Bad gateway/);
+  assert.match(await ann.sync(), /^up to date$/);
+  assert.equal(ann.read("sub/deep.md"), "c3\n");
+  assert.equal(ann.mine().length, 1, "no change proposing main's own update");
+
+  // her phone finds the change and shows its notes; edits there go to the same branch
+  assert.equal(await phone.sync(), "pulled");
+  assert.equal(await phone.sync(), "up to date");
+  assert.equal(phone.read("n1.md"), "ONE\ntwo\n3\n");
+  assert.ok(!fs.existsSync(phone.f("old.md")));
+  assert.equal(phone.read("deep/er/x.md"), "x\n", "new folders made one level at a time");
+  assert.equal(phone.mine()[0].branch, c1.branch);
+  assert.equal(phone.mine()[0].base, sh(`git -C ${gov} merge-base main ${c1.branch}`), "base found in the shallow copy");
+  phone.write("new.md", "hi phone\n");
+  assert.match(await phone.sync(), /^1 change sent/);
+
+  // same line edited on the desktop before it synced: conflict view, then the fix goes on top of the phone's commit
+  const phoneTip = sh(`git -C ${gov} rev-parse ${c1.branch}`);
+  ann.write("new.md", "hi desk\n");
+  await assert.rejects(ann.sync(), /edited here and on GitHub: new.md/);
+  assert.match(ann.read("new.md"), /<<<<<<< Yours\nhi desk\n=======\nhi phone\n>>>>>>> GitHub/);
+  await assert.rejects(ann.sync(), /still has conflict markers/);
+  ann.write("new.md", "hi both\n");
+  assert.match(await ann.sync(), /^1 change sent/);
+  assert.equal(sh(`git -C ${gov} show ${c1.branch}:new.md`), "hi both");
+  assert.equal(sh(`git -C ${gov} log -1 --format=%P ${c1.branch}`), phoneTip);
+
+  // publish: ready for review + auto-merge; a later unrelated edit starts a second draft
+  assert.match(await ann.p.publish("gov", ann.mine()[0], "Ann's edits", "why not"), /sent for approval/);
+  assert.deepEqual([prs[0].draft, prs[0].auto, prs[0].title, prs[0].body], [false, true, "Ann's edits", "why not\n\nProposed in Obsidian by ann."]);
+  ann.write("sub/deep.md", "ann deep\n");
+  await ann.sync();
+  assert.deepEqual(ann.mine().map((c) => [c.title, c.state, c.files]), [["Ann's edits", "In review", ["deep/er/x.md", "n1.md", "new.md", "old.md", "run.sh"]], ["deep", "Draft", ["sub/deep.md"]]]);
+
+  // approved and merged (squash) on GitHub: her folder shows main, the change is gone
+  gsh(`git fetch -q origin ${c1.branch} && git merge -q --squash FETCH_HEAD && git commit -qm "Ann's edits (#1)" && git push -q origin main`);
+  Object.assign(prs[0], { state: "closed", merged: true });
+  assert.match(await ann.sync(), /"Ann's edits" is in main/);
+  assert.deepEqual(ann.mine().map((c) => c.title), ["deep"]);
+  assert.equal(sh(`git -C ${gov} show main:new.md`), "hi both");
+  assert.equal(ann.read("n1.md"), "ONE\ntwo\n3\n");
+
+  // discard: the note goes back to main's version and the now-empty change closes, its branch deleted
+  const c2 = ann.mine()[0].branch;
+  ann.p.discarded.add("gov/sub/deep.md");
+  assert.match(await ann.sync(), /"deep" closed, nothing left in it/);
+  assert.equal(ann.read("sub/deep.md"), "c3\n");
+  assert.deepEqual([ann.mine().length, prs[2].state], [0, "closed"]);
+  assert.equal(sh(`git -C ${gov} branch --list ${c2}`), "");
+  assert.equal(await ben.sync(), "up to date");
+  assert.equal(ben.read("new.md"), "hi both\n", "main reached Ben");
+  assert.equal(ben.read("n2.md"), "ben\n", "his own change still shows");
+  console.log("ok: governed vault: changes, main merges, interrupted sync, second device, conflict, publish, merge, discard");
+
+  // ---- several notes per publish, sharing a change, near-live ----
+  const team = bareOf("team");
+  sh(`git init -q --bare -b main ${team} && git -C ${team} config http.receivepack true && cd sg && git push -q ${team} main`);
+  governedRepos.add("team");
+  const devT = (name, login) => {
+    const d = device(name, login), f = (x) => path.join(d.root, "team", x);
+    return { ...d, f, read: (x) => fs.readFileSync(f(x), "utf8"), write: (x, t) => fs.writeFileSync(f(x), t),
+      sync: () => d.p.sync("team", () => {}), list: () => d.p.s.changes.team ?? [], of: (x) => (d.p.s.changes.team ?? []).find((c) => c.files.includes(x)) };
+  };
+  const tmain = (f) => sh(`git -C ${team} show main:${f}`), at = (c, f) => sh(`git -C ${team} show ${c.branch}:${f}`);
+  const A2 = devT("ann-t", "ann"), B2 = devT("ben-t", "ben"), B3 = devT("ben-t2", "ben");
+  await A2.sync(); await A2.sync();
+
+  // move one note of a draft to a new change: the draft gives it back (main's version), the new change has it
+  A2.write("n1.md", "ann one\n"); A2.write("n2.md", "ann two\n");
+  await A2.sync();
+  const d1 = A2.of("n1.md");
+  assert.deepEqual(d1.files, ["n1.md", "n2.md"]);
+  A2.p.move("team", ["n2.md"]);
+  assert.match(await A2.sync(), /1 note moved to a new change/);
+  const d2 = A2.of("n2.md");
+  assert.notEqual(d2.branch, d1.branch);
+  assert.deepEqual([d1.files, d2.files], [["n1.md"], ["n2.md"]]);
+  assert.equal(at(d1, "n2.md"), tmain("n2.md"), "left the old change");
+  assert.equal(at(d2, "n2.md"), "ann two");
+  assert.equal(A2.read("n2.md"), "ann two\n", "the note here is untouched");
+  assert.equal(prs.find((x) => x.head === d2.branch).draft, true);
+  A2.write("sub/deep.md", "ann deep\n"); // a later edit goes to her first draft
+  await A2.sync();
+  assert.equal(A2.of("sub/deep.md"), d1);
+
+  // publish with a note unticked: it moves to a new draft first; the window shows the approval rule
+  assert.equal(await A2.p.approvalRule("team"), "Needs 1 approval from code owners");
+  await A2.p.publish("team", d1, "Ann's batch", "", ["sub/deep.md"]);
+  const p1 = prs.find((x) => x.head === d1.branch);
+  assert.deepEqual([p1.draft, d1.files], [false, ["n1.md"]]);
+  assert.equal(at(d1, "sub/deep.md"), tmain("sub/deep.md"));
+  assert.equal(at(A2.of("sub/deep.md"), "sub/deep.md"), "ann deep");
+  assert.equal(A2.of("sub/deep.md").state, "Draft");
+
+  // collaborate on an unchanged note: its own change (held while unchanged) and a link to it
+  const link = A2.p.collaborate("team", "new.md"), q = Object.fromEntries(new URL(link).searchParams);
+  assert.match(q.change, /^change\/ann\//);
+  assert.equal(link, changeLink("team", q.change, "new.md"));
+  await A2.sync();
+  const shared = A2.of("new.md");
+  assert.deepEqual([shared.branch, shared.hold, shared.files], [q.change, ["new.md"], ["new.md"]]);
+  assert.equal(sh(`git -C ${team} rev-parse ${q.change}^{tree}`), sh(`git -C ${team} rev-parse main^{tree}`), "no edit yet");
+  const sp = prs.find((x) => x.head === q.change);
+  assert.ok(sp && sp.draft);
+
+  // Ben opens the link: bad links and vaults he can't reach are refused; then he joins and gets the note
+  B2.p.names = ["team"];
+  await assert.rejects(B2.p.join({ repo: "team", change: "main", file: "x.md" }), /not a change link/);
+  await assert.rejects(B2.p.join({ repo: "team", change: q.change, file: "../x.md" }), /not a change link/);
+  await assert.rejects(B2.p.join({ repo: "secret", change: q.change }), /You don't have access to secret/);
+  const joined = await B2.p.join(q);
+  assert.deepEqual(sp.assignees, ["ben"]);
+  assert.deepEqual(B2.p.opened, ["team/new.md"]);
+  assert.deepEqual([joined.branch, joined.people], [q.change, ["ben"]]);
+  // his edit to the shared note goes to Ann's change; his other edit to a draft of his own
+  B2.write("new.md", "alpha beta\ngamma delta\n"); B2.write("n1.md", "ben one\n");
+  await B2.sync();
+  assert.equal(at(joined, "new.md"), "alpha beta\ngamma delta");
+  assert.match(B2.of("n1.md").branch, /^change\/ben\//);
+  await A2.sync();
+  assert.equal(A2.read("new.md"), "alpha beta\ngamma delta\n");
+  assert.deepEqual(shared.people, ["ben"]);
+  // the change he joined follows him to his phone
+  B3.p.names = ["team"];
+  await B3.sync(); await B3.sync();
+  assert.equal(B3.of("new.md").branch, q.change);
+  assert.equal(B3.read("new.md"), "alpha beta\ngamma delta\n");
+
+  // near-live: Ben's word comes into Ann's open editor next to what she is typing
+  B2.write("new.md", "alpha BETA\ngamma delta\n");
+  assert.equal(await B2.p.liveSync("team", joined), "ok");
+  const editor = { t: "alpha beta\ngamma DELTA\n", read() { return this.t; }, write(now, next) { const e = smallestEdit(now, next); this.t = this.t.slice(0, e.from) + e.text + this.t.slice(e.to); } };
+  assert.equal(await A2.p.liveSync("team", shared, "new.md", editor), "ok");
+  assert.equal(editor.t, "alpha BETA\ngamma DELTA\n");
+  assert.equal(at(shared, "new.md"), "alpha BETA\ngamma DELTA");
+  // same line, different words: both kept
+  B2.write("new.md", "alpha BETA\nGAMMA DELTA\n");
+  assert.equal(await B2.p.liveSync("team", joined), "ok");
+  assert.equal(B2.read("new.md"), "alpha BETA\nGAMMA DELTA\n");
+  editor.t = "alpha BETA\ngamma DELTA done\n";
+  assert.equal(await A2.p.liveSync("team", shared, "new.md", editor), "ok");
+  assert.equal(editor.t, "alpha BETA\nGAMMA DELTA done\n");
+  // someone pushes between Ann's download and her push: refused, downloaded again, retried
+  let raced = 0;
+  globalThis.beforeGit = async (o) => {
+    if (!o.url.includes("service=git-receive-pack") || raced++) return;
+    sh(`rm -rf race && git clone -q -b ${q.change} ${team} race && cd race && git config user.email r@x && git config user.name cleo && ` +
+       `printf 'zero\\nalpha BETA\\nGAMMA DELTA done\\n' > new.md && git commit -qam race && git push -q origin ${q.change}`);
+  };
+  editor.t = "alpha BETA\nGAMMA DELTA done!\n";
+  assert.equal(await A2.p.liveSync("team", shared, "new.md", editor), "ok");
+  globalThis.beforeGit = undefined;
+  assert.equal(raced, 2, "refused once, pushed on the second try");
+  assert.equal(editor.t, "zero\nalpha BETA\nGAMMA DELTA done!\n");
+  assert.equal(at(shared, "new.md"), "zero\nalpha BETA\nGAMMA DELTA done!");
+  // the same word both ways: conflict markers and the conflict view
+  await B2.sync();
+  B2.write("new.md", "zero\nalpha BETA\nGAMMA DELTA ben\n");
+  assert.equal(await B2.p.liveSync("team", joined), "ok");
+  editor.t = "zero\nalpha BETA\nGAMMA DELTA ann\n";
+  assert.equal(await A2.p.liveSync("team", shared, "new.md", editor), "conflict");
+  assert.match(editor.t, /<<<<<<< Yours\nGAMMA DELTA ann\n=======\nGAMMA DELTA ben\n>>>>>>>/);
+  assert.deepEqual(A2.p.s.merging.team.files, ["new.md"]);
+  assert.equal(await A2.p.liveSync("team", shared, "new.md", editor), "conflict", "paused until fixed");
+  editor.t = "zero\nalpha BETA\nGAMMA DELTA ann+ben\n";
+  fs.writeFileSync(A2.f("new.md"), editor.t);
+  delete A2.p.s.merging.team;
+  assert.equal(await A2.p.liveSync("team", shared, "new.md", editor), "ok");
+  assert.equal(at(shared, "new.md"), "zero\nalpha BETA\nGAMMA DELTA ann+ben");
+
+  // Ben leaves: unassigned, the change is gone from his devices, the note shows main's version
+  await B2.p.leave("team", joined);
+  assert.deepEqual(sp.assignees, []);
+  assert.equal(B2.of("new.md"), undefined);
+  assert.equal(B2.read("new.md"), tmain("new.md") + "\n");
+  await B2.sync();
+  assert.equal(B2.of("new.md"), undefined, "not picked up again");
+  console.log("ok: move notes to a new change, publish part of a draft, collaborate, join by link, joined change on a 2nd device, near-live merge + retry + conflict, leave");
+
+  // rollout: the ruleset goes on while an old plugin version has an edit committed here that GitHub refused
+  const rr = bareOf("roll");
+  sh(`git init -q --bare -b main ${rr} && git -C ${rr} config http.receivepack true && cd sg && git push -q ${rr} main`);
+  const R = device("rita"), rdir = path.join(R.root, "roll");
+  assert.equal(await R.p.sync("roll", () => {}), "pulled");
+  fs.writeFileSync(path.join(rdir, "n2.md"), "rita\n");
+  sh(`git -c user.name=rita -c user.email=r@x commit -qam "Obsidian: 1 file by rita"`, rdir);
+  governedRepos.add("roll");
+  const rmain = sh(`git -C ${rr} rev-parse main`);
+  assert.match(await R.p.sync("roll", () => {}), /^1 change sent/);
+  assert.equal(sh(`git -C ${rr} rev-parse main`), rmain, "main untouched");
+  assert.equal(sh(`git -C ${rr} show ${R.p.s.changes.roll[0].branch}:n2.md`), "rita", "the refused edit is in her change");
+  console.log("ok: vault turned governed with a refused local commit");
 } finally {
   server.close();
   fs.rmSync(tmp, { recursive: true, force: true });

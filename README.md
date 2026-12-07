@@ -30,6 +30,20 @@ Real git in the plugin ([isomorphic-git](https://isomorphic-git.org)), no git in
 - A folder that already exists without git (pulled by 0.4.0, or made by hand) shows **Link**: it becomes a git repo in place. Notes edited since the 0.4.0 pull and new notes are kept and sent on the next Sync; untouched notes get GitHub's latest version.
 - Empty repos work: Pull, add notes, Sync makes the first commit on `main`.
 
+## Vaults that need approval
+When a vault's `main` requires approval (a GitHub ruleset with a pull-request rule), the plugin sees it and Sync never sends anything to `main`:
+
+- **Your edits** (new, edited and deleted notes) go to your draft change: a branch `change/<you>/…` with a draft pull request. It is listed under the vault in the panel, and your other devices pick it up. Your folder keeps showing your version of those notes; every other note still updates from `main` on each Sync.
+- **Publish** (on the change's row) asks for approval, with a title and an optional "why". The approvers come from the repo's `.github/CODEOWNERS`. The change merges by itself once approved (auto-merge). Edits made afterwards start a new draft, except edits to notes the change already holds: those go into it, and GitHub asks for approval again.
+- **Approvers**: *Waiting for your approval* at the top of the panel (checked every 10 minutes, with a notice) → **Review** shows what is added, edited and deleted → **Approve** or **Ask for changes**.
+- While a change is a draft, `main`'s newer edits to its notes are merged in, with the same conflict view as above. A published change is left as it is. If it conflicts with `main`, **Fix on GitHub** opens GitHub's conflict page.
+- Right-click a note in a change: **Discard my edits to this note** (back to `main`'s version; an empty change closes), **Open change on GitHub**.
+- **Several notes, one publish**: everything you edit collects in your draft. **Move to a new change** (one note or several selected) splits notes into a draft of their own. **Publish** has a checkbox per note; unticked ones move to a new draft.
+- **Collaborate on this note** (right-click) gives the note a change of its own and copies its link (`obsidian://github-connect?repo=…&change=…&file=…`). Whoever opens it, with write access to the vault, joins: they become an assignee of the pull request, get the note, and their edits to it go to that change. **Leave this change** undoes that.
+- **Near-live**: while a shared note is open, its change syncs every 3–10 seconds, merging word by word. The status bar shows `Live: <note> · synced <n> s ago`. Conflict markers only when two people change the same word.
+
+It needs the app's **Pull requests: read & write** permission. Design and setup: [docs/changes-and-approval.md](docs/changes-and-approval.md).
+
 ## Install for testing
 With [BRAT](https://github.com/TfTHacker/obsidian42-brat): Add beta plugin → `metricInch/obsidian-github-connect`.
 
