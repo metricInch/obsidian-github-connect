@@ -148,6 +148,16 @@ Right-click menu on a note in a governed vault: **Collaborate on this note**, **
 The folder knows which `main` it shows, and that only moves after `main`'s notes are written. So a Sync that stops halfway
 can't mistake `main`'s newer notes for edits made here. That is what happened in the two November rollbacks.
 
+**Automatic Sync (0.7.0-rc.2).** A governed vault syncs by itself:
+- when Obsidian starts (the plugin asks GitHub once per vault whether it has the rule);
+- every 5 minutes;
+- 30 s after typing stops in one of its notes;
+- on return to the foreground, if the last Sync was over 5 minutes ago.
+
+These automatic runs are quiet, and after a failure they wait 5 minutes before trying again. A vault without the rule is
+never synced automatically, because there a Sync writes to `main`. If the rule is removed, the next automatic run
+stops and leaves the vault manual.
+
 ## GitHub setup (an org owner, about 15 minutes per repo, no code)
 
 Checked on 2026-12-07: the org is on Enterprise, so rulesets work. No vault repo has a rule on `main`, and none has a CODEOWNERS file.

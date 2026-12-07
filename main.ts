@@ -139,8 +139,15 @@ export default class GitHubConnect extends Plugin {
       this.join(q).catch((e) => new Notice(`GitHub: ${e.message}`, 15000));
     });
     // Near-live: a shared note open in the editor syncs its change every few seconds.
-    this.registerEvent(this.app.workspace.on("editor-change", () => { this.typed = Date.now(); }));
+    this.registerEvent(this.app.workspace.on("editor-change", (_e, info) => {
+      this.typed = Date.now();
+      const repo = info.file?.path.split("/")[0];
+      if (repo) this.typedIn[repo] = this.typed;
+    }));
     this.registerInterval(window.setInterval(() => this.liveTick(), 1000));
+    // Vaults that need approval sync by themselves: at start, then on autoDue's timing. Others stay manual.
+    this.app.workspace.onLayoutReady(() => this.autoStart());
+    this.registerInterval(window.setInterval(() => this.autoTick(), 5000));
     this.addCommand({ id: "sign-in", name: "Sign in", callback: () => this.signIn().catch((e) => new Notice(`GitHub: ${e.message}`)) });
     this.addCommand({ id: "vaults", name: "Open vaults", callback: () => this.openView() });
     this.addCommand({ id: "sync-current", name: "Sync the vault of the current note", checkCallback: (checking) => {
@@ -191,19 +198,53 @@ export default class GitHubConnect extends Plugin {
   }
 
   // Start Pull / Link / Sync in the background; progress goes to listeners and the status bar.
-  run(repo: string) {
+  // auto: an automatic Sync. Quiet: only news (merged, closed, changes requested) and conflicts get a notice;
+  // errors show in the panel, and the next try waits 5 minutes.
+  run(repo: string, auto = false) {
     if (this.jobs.has(repo)) return;
     delete this.errors[repo];
     this.jobs.set(repo, { step: "Starting", t0: Date.now() });
     this.changed(true);
-    this.sync(repo, (step, frac) => { this.jobs.set(repo, { ...this.jobs.get(repo)!, step, frac }); this.changed(false); })
-      .then((m) => { new Notice(`${repo}: ${m}`); },
-        (e) => {
-          this.errors[repo] = e.message;
+    this.sync(repo, (step, frac) => { this.jobs.set(repo, { ...this.jobs.get(repo)!, step, frac }); this.changed(false); }, auto)
+      .then((m) => {
+        if (!auto) new Notice(`${repo}: ${m}`);
+        else if (this.news[repo]?.length) new Notice(`${repo}: ${this.news[repo].join(". ")}`, 10000);
+      }, (e) => {
+        this.errors[repo] = e.message;
+        if (!auto) {
           new Notice(`${repo}: ${e.message}`, 15000);
           if (this.s.merging[repo]) this.resolve(repo);
-        })
+        } else {
+          this.failed[repo] = Date.now();
+          if (this.s.merging[repo]) new Notice(`${repo}: conflicts to fix. GitHub vaults → Resolve`, 15000);
+        }
+      })
       .finally(() => { this.jobs.delete(repo); this.changed(true); });
+  }
+
+  typedIn: Record<string, number> = {}; // repo -> last keystroke in one of its notes (ms)
+  failed: Record<string, number> = {}; // repo -> last failed automatic Sync (ms)
+  news: Record<string, string[]> = {}; // repo -> what the last Sync found: merged, closed, changes requested
+  autoOn(repo: string) { return !!this.s.seen[repo] || !!this.s.changes[repo]?.length; }
+
+  // At start: ask GitHub once per pulled vault whether it needs approval, and sync those.
+  async autoStart() {
+    if (!this.token) return;
+    for (const repo of Object.keys(this.s.synced)) {
+      if (!(await this.app.vault.adapter.exists(`${repo}/.git`))) continue;
+      const branch = (await git.currentBranch({ fs: this.g.fs, dir: repo }).catch(() => null)) ?? "main";
+      if (this.autoOn(repo) || (await this.governed(repo, branch).catch(() => false))) this.run(repo, true);
+    }
+  }
+
+  autoTick() {
+    if (!this.token || document.hidden) return;
+    const now = Date.now();
+    for (const repo of Object.keys(this.s.synced)) {
+      if (!this.autoOn(repo) || this.s.merging[repo] || (this.live?.repo === repo && this.live.running)) continue;
+      const running = this.jobs.has(repo) || this.busy.has(repo);
+      if (autoDue(now, this.typedIn[repo] ?? 0, this.s.synced[repo], this.failed[repo] ?? 0, running)) this.run(repo, true);
+    }
   }
 
   resolve(repo: string) { new ConflictModal(this, repo, [...(this.s.merging[repo]?.files ?? [])]).open(); }
@@ -441,7 +482,7 @@ export default class GitHubConnect extends Plugin {
 
   // Pull (first time: shallow clone) or sync: commit local changes, fetch, merge, push.
   // Returns a one-line summary; throws with a readable message.
-  async sync(repo: string, say: (step: string, done?: number) => void): Promise<string> {
+  async sync(repo: string, say: (step: string, done?: number) => void, auto = false): Promise<string> {
     if (!this.token) throw new Error("sign in first");
     if (this.live?.repo === repo) await this.live.running; // a near-live round finishes first
     await this.app.workspace.getActiveViewOfType(MarkdownView)?.save(); // the editor's newest text is on disk
@@ -503,6 +544,12 @@ export default class GitHubConnect extends Plugin {
       }
       if ((await git.resolveRef({ fs, dir, ref: "HEAD" }).catch(() => null)) && (await this.governed(repo, branch)))
         return this.done(repo, await this.syncChanges(repo, branch, say, onProgress));
+      if (auto) { // the rule is gone (or unreadable): here a Sync writes to main, so only by hand
+        delete this.s.seen[repo];
+        await this.save();
+        this.news[repo] = ["no approval rule here any more, so it syncs only when you press Sync"];
+        return this.news[repo][0];
+      }
 
       say("Saving your changes");
       const changed = await stageAll(fs, dir);
@@ -601,12 +648,12 @@ export default class GitHubConnect extends Plugin {
         if (!holder.has(f) && (h ? w !== 1 : w !== 0)) { edits.set(f, undefined); baseOf.set(f, await blob(B, f)); }
 
       // 2. Changes GitHub merged or closed: notes untouched since go back to main, newer edits start a new change
-      const notes: string[] = [], reset = new Set<string>();
+      const notes: string[] = [], news: string[] = [], reset = new Set<string>();
       for (const c of [...list]) {
         if (!c.pr || open.some((o) => o.headRefName === c.branch)) continue;
         const pr = await this.json(`/repos/${OWNER}/${repo}/pulls/${c.pr}`);
         list.splice(list.indexOf(c), 1);
-        notes.push(pr.merged ? `"${c.title}" is in main` : `"${c.title}" was closed, its notes are back to main's version`);
+        news.push(pr.merged ? `"${c.title}" is in main` : `"${c.title}" was closed, its notes are back to main's version`);
         for (const f of c.files) {
           holder.delete(f);
           if (edits.has(f)) { edits.set(f, undefined); baseOf.set(f, await blob(c.tip, f)); } else reset.add(f);
@@ -620,7 +667,9 @@ export default class GitHubConnect extends Plugin {
       for (const o of open) {
         let c = list.find((x) => x.branch === o.headRefName);
         if (!c) list.push((c = { branch: o.headRefName, tip: "", base: B, files: [] }));
+        const was = c.state;
         Object.assign(c, { pr: o.number, id: o.id, url: o.url, title: o.title, state: stateOf(o), people: o.assignees.nodes.map((x: any) => x.login) });
+        if (c.state === "Changes requested" && was !== c.state) news.push(`"${c.title}": changes requested`);
         if (o.headRefOid === c.tip) continue;
         say(`Downloading "${c.title}"`);
         await git.fetch({ ...g, dir, singleBranch: true, ref: c.branch, tags: false });
@@ -752,7 +801,8 @@ export default class GitHubConnect extends Plugin {
       await git.writeRef({ fs, dir, ref: `refs/heads/${branch}`, value: M, force: true });
       this.s.seen[repo] = M;
       delete this.s.moves[repo];
-      return [sent ? `${sent} change${sent > 1 ? "s" : ""} sent; approval needed before main` : "up to date", ...notes].join(". ");
+      this.news[repo] = news;
+      return [sent ? `${sent} change${sent > 1 ? "s" : ""} sent; approval needed before main` : "up to date", ...news, ...notes].join(". ");
     } finally {
       await this.save();
     }
@@ -940,6 +990,10 @@ export const ruleText = (p: any) => {
   return n ? `Needs ${n} approval${n > 1 ? "s" : ""}${p.require_code_owner_review ? " from code owners" : ""}` : "Needs no approval";
 };
 // Near-live timing: 3 s after typing stops, at least every 10 s while it goes on, every 10 s when idle.
+// Automatic Sync of a vault that needs approval: 30 s after typing stops (if typed since the last Sync),
+// and at least every 5 min; never while a job runs, and not within 5 min of a failure (offline, GitHub down).
+export const autoDue = (now: number, typed: number, synced: number, failed: number, running: boolean) =>
+  !running && now - failed >= 300_000 && (now - synced >= 300_000 || (typed > synced && now - typed >= 30_000));
 export const due = (now: number, typed: number, ran: number) =>
   typed > ran ? now - typed >= 3000 || now - ran >= 10_000 : now - ran >= 10_000;
 // The one replacement that turns a into b: common start and end kept, so a cursor outside it stays put.
@@ -1176,7 +1230,7 @@ class VaultsView extends ItemView {
       } else {
         row.setDesc(p.errors[name] ? `Failed: ${p.errors[name]}`
           : m ? `Conflicts to fix: ${m.files.join(", ")}`
-          : here ? `In folder ${name}/ · synced ${p.s.synced[name] ? ago(p.s.synced[name]) : "never"}`
+          : here ? `In folder ${name}/ · synced ${p.s.synced[name] ? ago(p.s.synced[name]) : "never"}${p.autoOn(name) ? " · Syncs automatically" : ""}`
           : folder ? `Folder ${name}/ is here but not linked to git yet. Your notes are kept.` : "Not on this device");
       }
       if (m && !job) row.addButton((b) => b.setButtonText("Resolve").setCta().onClick(() => p.resolve(name)));

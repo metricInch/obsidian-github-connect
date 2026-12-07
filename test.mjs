@@ -11,7 +11,7 @@ import path from "node:path";
 const stub = `
 export class Plugin { constructor(app) { this.app = app } async loadData() { return {} } async saveData() {} }
 export class PluginSettingTab {} export class Setting {} export class ItemView {}
-export class Notice { hide() {} }
+export class Notice { constructor(m) { (globalThis.notices ??= []).push(m) } hide() {} }
 export class Modal {} export class Component {} export class MarkdownView {} export class TFile {} export const MarkdownRenderer = {};
 export const normalizePath = (x) => x.split("/").filter(Boolean).join("/") || "/";
 // Local git server goes over real HTTP; everything else to the fake GitHub API.
@@ -26,7 +26,7 @@ const out = await build({ entryPoints: ["main.ts"], bundle: true, write: false, 
     b.onResolve({ filter: /^obsidian$/ }, () => ({ path: "obsidian", namespace: "stub" }));
     b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({ contents: stub, loader: "js" }));
   } }] });
-const { default: GitHubConnect, vaultlessUrl, dropVault, hunks, parts, pick, merge3, titleOf, changeLink, ruleText, due, smallestEdit, applyText } = await import("data:text/javascript;base64," + Buffer.from(out.outputFiles[0].text).toString("base64"));
+const { autoDue, default: GitHubConnect, vaultlessUrl, dropVault, hunks, parts, pick, merge3, titleOf, changeLink, ruleText, due, smallestEdit, applyText } = await import("data:text/javascript;base64," + Buffer.from(out.outputFiles[0].text).toString("base64"));
 
 function setup(refreshWorks = true) {
   const secrets = new Map();
@@ -102,6 +102,19 @@ console.log("ok: conflict picker");
   assert.equal(titleOf(["a.md", "b/c.md", "d.png"]), "a and 2 more");
 }
 console.log("ok: merge3, change titles");
+
+{ // automatic Sync timing (vaults that need approval): 30 s after typing, every 5 min, 5 min back-off, never twice at once
+  const m = 60_000, t = 10 * 60 * m;
+  assert.equal(autoDue(t, 0, t - 5 * m, 0, false), true, "5 min since the last Sync");
+  assert.equal(autoDue(t, 0, t - 4 * m, 0, false), false);
+  assert.equal(autoDue(t, t - 31_000, t - m, 0, false), true, "30 s after typing stopped");
+  assert.equal(autoDue(t, t - 10_000, t - m, 0, false), false, "still typing");
+  assert.equal(autoDue(t, t - 2 * m, t - m, 0, false), false, "typed before the last Sync");
+  assert.equal(autoDue(t, t - 31_000, t - m, t - 4 * m, false), false, "failed 4 min ago");
+  assert.equal(autoDue(t, 0, t - 6 * m, t - 6 * m, false), true);
+  assert.equal(autoDue(t, t - 31_000, t - 6 * m, 0, true), false, "a job is running");
+}
+console.log("ok: automatic Sync timing");
 
 { // word-level merge: same line, different words merge; the same word changed both ways conflicts
   assert.deepEqual(merge3("the cat sat\n", "the dog sat\n", "the cat stood\n", "z"), { text: "the dog stood\n", clean: true });
@@ -652,6 +665,44 @@ try {
   assert.equal(sh(`git -C ${rr} rev-parse main`), rmain, "main untouched");
   assert.equal(sh(`git -C ${rr} show ${R.p.s.changes.roll[0].branch}:n2.md`), "rita", "the refused edit is in her change");
   console.log("ok: vault turned governed with a refused local commit");
+
+  // automatic Sync: quiet in a vault that needs approval; never in one without the rule (there it writes to main)
+  globalThis.document ??= { hidden: false };
+  const settle = (p) => new Promise((r) => { const f = () => { if (!p.jobs.size) { p.listeners.delete(f); r(); } }; p.listeners.add(f); f(); });
+  const notes0 = () => (globalThis.notices ?? []).length;
+  const zed = devG("zed");
+  assert.equal(await zed.sync(), "pulled");
+  let n0 = notes0();
+  await zed.p.autoStart(); // asks GitHub once: governed, so it syncs
+  await settle(zed.p);
+  assert.ok(zed.p.autoOn("gov") && !zed.p.errors.gov);
+  zed.write("n2.md", "zed\n");
+  zed.p.s.synced.gov = Date.now() - 60_000; zed.p.typedIn.gov = Date.now() - 31_000;
+  zed.p.autoTick();
+  await settle(zed.p);
+  assert.equal(notes0(), n0, "automatic Sync shows no notice");
+  assert.equal(sh(`git -C ${gov} show ${zed.mine()[0].branch}:n2.md`), "zed", "the edit went to zed's draft");
+  zed.p.autoTick();
+  assert.equal(zed.p.jobs.size, 0, "not due again right away");
+
+  const v1 = sh(`git -C ${bareOf("vault1")} rev-parse main`);
+  A.write("n1.md", "not sent by itself\n");
+  A.p.s.synced.vault1 = Date.now() - 600_000; A.p.typedIn.vault1 = Date.now() - 31_000;
+  await A.p.autoStart(); A.p.autoTick();
+  assert.equal(A.p.jobs.size, 0, "a vault without the rule never syncs by itself");
+  assert.equal(sh(`git -C ${bareOf("vault1")} rev-parse main`), v1);
+
+  const yan = devG("yan"); // the rule is removed later: an automatic Sync stops, main untouched
+  await yan.sync(); await yan.sync();
+  assert.ok(yan.p.autoOn("gov"));
+  governedRepos.delete("gov");
+  yan.write("n1.md", "yan\n");
+  const gm = main();
+  assert.match(await yan.p.sync("gov", () => {}, true), /no approval rule here any more/);
+  assert.equal(main(), gm, "an automatic Sync never writes to main");
+  assert.ok(!yan.p.autoOn("gov"));
+  governedRepos.add("gov");
+  console.log("ok: automatic Sync: quiet in a governed vault, never in others, stops when the rule goes");
 } finally {
   server.close();
   fs.rmSync(tmp, { recursive: true, force: true });
