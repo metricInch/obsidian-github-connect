@@ -3,7 +3,7 @@ import git, { GitHttpRequest, GitHttpResponse } from "isomorphic-git";
 // @ts-ignore: no types; the 3-way line merge isomorphic-git itself uses
 import diff3Merge from "diff3";
 import {
-  App, DataAdapter, ItemView, MarkdownView, Modal, Notice, Plugin, PluginSettingTab, Setting, Stat, TFile, WorkspaceLeaf,
+  App, DataAdapter, ItemView, MarkdownView, Modal, Notice, Plugin, PluginSettingTab, Setting, Stat, TAbstractFile, TFile, WorkspaceLeaf,
   RequestUrlResponse, normalizePath, requestUrl,
 } from "obsidian";
 
@@ -25,10 +25,12 @@ interface Settings {
 interface Move { branch: string; files: string[]; hold?: boolean }
 // Where text is read and written: the open editor, or the note on disk.
 export interface Doc { read(): string | Promise<string>; write(now: string, next: string): void | Promise<void> }
-// A change: notes on their way to main, on branch change/<login>/<stamp>, with a pull request once pushed.
-// tip = the branch commit this folder shows; base = the main commit it was last brought up to date with.
+// A change: notes on their way to main, on branch change/<login>/<stamp>. Edits are committed to it on this device
+// as you work; it reaches GitHub (with a pull request) only when you publish it, or share it to work on together.
+// tip = the branch commit this folder shows (local); pushed = the commit GitHub has, as last sent or downloaded
+// (none: only on this device); base = the main commit it was last brought up to date with.
 interface Change {
-  branch: string; tip: string; base: string; files: string[];
+  branch: string; tip: string; base: string; files: string[]; pushed?: string;
   pr?: number; id?: string; url?: string; title?: string; state?: string;
   hold?: string[]; // notes kept in the change while unchanged (shared to work on together)
   people?: string[]; // assignees: who joined it from a change link
@@ -98,6 +100,8 @@ export default class GitHubConnect extends Plugin {
     const d = (await this.loadData()) ?? {};
     if (d.token) { this.token = d.token; delete d.token; } // move 0.1.0 plaintext token out of data.json
     this.s = { ...DEFAULTS, synced: {}, merging: {}, changes: {}, seen: {}, moves: {}, ...d };
+    // 0.7.0-rc.1..3 pushed every change at once: what it synced is what GitHub has
+    for (const cs of Object.values(this.s.changes)) for (const c of cs) if (c.pr && c.pushed === undefined) c.pushed = c.tip;
     await this.save();
     this.addSettingTab(new Tab(this.app, this));
     this.registerView(VIEW, (leaf) => new VaultsView(leaf, this));
@@ -139,13 +143,17 @@ export default class GitHubConnect extends Plugin {
       this.join(q).catch((e) => new Notice(`GitHub: ${e.message}`, 15000));
     });
     // Near-live: a shared note open in the editor syncs its change every few seconds.
-    this.registerEvent(this.app.workspace.on("editor-change", (_e, info) => {
-      this.typed = Date.now();
-      const repo = info.file?.path.split("/")[0];
-      if (repo) this.typedIn[repo] = this.typed;
-    }));
+    this.registerEvent(this.app.workspace.on("editor-change", () => { this.typed = Date.now(); }));
+    // Edits in a vault that needs approval are committed to your local draft as you work, no button, no network.
+    // "create" also fires for every file while Obsidian loads, so it is hooked once the layout is ready.
+    const watch = (f: TAbstractFile, old?: string) => { this.touched(f.path); if (old) this.touched(old); };
+    this.registerEvent(this.app.vault.on("modify", (f) => watch(f)));
+    this.registerEvent(this.app.vault.on("delete", (f) => watch(f)));
+    this.registerEvent(this.app.vault.on("rename", (f, old) => watch(f, old)));
+    this.app.workspace.onLayoutReady(() => this.registerEvent(this.app.vault.on("create", (f) => watch(f))));
+    this.register(() => Object.values(this.timers).forEach((t) => clearTimeout(t)));
     this.registerInterval(window.setInterval(() => this.liveTick(), 1000));
-    // Vaults that need approval sync by themselves: at start, then on autoDue's timing. Others stay manual.
+    // Vaults that need approval download main by themselves: at start, then every 5 min. Others stay manual.
     this.app.workspace.onLayoutReady(() => this.autoStart());
     this.registerInterval(window.setInterval(() => this.autoTick(), 5000));
     this.addCommand({ id: "sign-in", name: "Sign in", callback: () => this.signIn().catch((e) => new Notice(`GitHub: ${e.message}`)) });
@@ -222,10 +230,23 @@ export default class GitHubConnect extends Plugin {
       .finally(() => { this.jobs.delete(repo); this.changed(true); });
   }
 
-  typedIn: Record<string, number> = {}; // repo -> last keystroke in one of its notes (ms)
   failed: Record<string, number> = {}; // repo -> last failed automatic Sync (ms)
   news: Record<string, string[]> = {}; // repo -> what the last Sync found: merged, closed, changes requested
   autoOn(repo: string) { return !!this.s.seen[repo] || !!this.s.changes[repo]?.length; }
+
+  // Track edits: a file of a vault that needs approval changed; commit it to your local branch 3 s after the
+  // last change in that vault. Busy (a Sync or near-live round on it): try again after the delay.
+  timers: Record<string, ReturnType<typeof setTimeout>> = {};
+  trackDelay = 3000;
+  touched(path: string) {
+    const repo = path.split("/")[0];
+    if (!path.includes("/") || path.includes("/.git/") || path.endsWith("/.git") || !this.autoOn(repo)) return;
+    clearTimeout(this.timers[repo]);
+    this.timers[repo] = setTimeout(() => {
+      if (this.busy.has(repo)) return this.touched(path);
+      this.track(repo).catch((e) => { this.errors[repo] = e.message; this.changed(true); });
+    }, this.trackDelay);
+  }
 
   // At start: ask GitHub once per pulled vault whether it needs approval, and sync those.
   async autoStart() {
@@ -243,7 +264,7 @@ export default class GitHubConnect extends Plugin {
     for (const repo of Object.keys(this.s.synced)) {
       if (!this.autoOn(repo) || this.s.merging[repo] || (this.live?.repo === repo && this.live.running)) continue;
       const running = this.jobs.has(repo) || this.busy.has(repo);
-      if (autoDue(now, this.typedIn[repo] ?? 0, this.s.synced[repo], this.failed[repo] ?? 0, running)) this.run(repo, true);
+      if (autoDue(now, this.s.synced[repo], this.failed[repo] ?? 0, running)) this.run(repo, true);
     }
   }
 
@@ -348,14 +369,23 @@ export default class GitHubConnect extends Plugin {
     this.changed(true);
   }
 
-  // Ask the approvers. Sync first, so what they approve is what is here. Auto-merge lands it once approved.
+  // Publish: push the branch and open its pull request for approval (a shared draft's is marked ready).
+  // Sync first, so main is in and what they approve is what is here. Auto-merge lands it once approved.
   // leaveOut: notes unticked in the Publish window; they move to a new draft first.
   async publish(repo: string, c: Change, title: string, why: string, leaveOut: string[] = []) {
     if (leaveOut.length) this.move(repo, leaveOut);
     await this.sync(repo, () => {});
-    if (!this.s.changes[repo]?.includes(c) || !c.id) throw new Error("this change is no longer open");
-    await this.json(`/repos/${OWNER}/${repo}/pulls/${c.pr}`, "PATCH", { title, body: `${why ? `${why}\n\n` : ""}Proposed in Obsidian by ${this.s.login}.` });
-    await this.gql(`mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){clientMutationId}}`, { id: c.id });
+    if (!this.s.changes[repo]?.includes(c) || !c.tip) throw new Error("this change is no longer open");
+    await this.send(repo, c);
+    const body = `${why ? `${why}\n\n` : ""}Proposed in Obsidian by ${this.s.login}.`;
+    if (!c.pr) {
+      const branch = (await git.currentBranch({ fs: this.g.fs, dir: repo }).catch(() => null)) ?? "main";
+      const pr = await this.json(`/repos/${OWNER}/${repo}/pulls`, "POST", { title, head: c.branch, base: branch, body });
+      Object.assign(c, { pr: pr.number, id: pr.node_id, url: pr.html_url });
+    } else {
+      await this.json(`/repos/${OWNER}/${repo}/pulls/${c.pr}`, "PATCH", { title, body });
+      if (isDraft(c)) await this.gql(`mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){clientMutationId}}`, { id: c.id });
+    }
     Object.assign(c, { title, state: "In review" });
     await this.save();
     this.changed(true);
@@ -365,6 +395,25 @@ export default class GitHubConnect extends Plugin {
     } catch (e: any) {
       return `sent for approval. It will not merge by itself (${e.message}): the approver merges it`;
     }
+  }
+
+  // Publish update: a published change's edits since, pushed. Sync first, so main and others' commits are in.
+  async publishUpdate(repo: string, c: Change) {
+    await this.sync(repo, () => {});
+    if (!this.s.changes[repo]?.includes(c)) throw new Error("this change is no longer open");
+    const had = c.tip !== c.pushed;
+    await this.send(repo, c);
+    await this.save();
+    this.changed(true);
+    return had ? `"${c.title}" updated on GitHub` : `"${c.title}" is already up to date on GitHub`;
+  }
+
+  // Push a change's branch as it is here. GitHub refuses if someone pushed meanwhile: the next Sync merges theirs.
+  async send(repo: string, c: Change) {
+    if (!c.tip || c.tip === c.pushed) return;
+    const r = await git.push({ ...this.g, dir: repo, ref: c.branch, remoteRef: `refs/heads/${c.branch}` });
+    if (!r.ok) throw new Error(`GitHub refused the push: ${r.error ?? "unknown"}`);
+    c.pushed = c.tip;
   }
 
   // "Needs 1 approval from code owners": main's pull-request rule, for the Publish window.
@@ -426,11 +475,10 @@ export default class GitHubConnect extends Plugin {
     this.changed(true);
   }
 
-  // Back to main's version (a new note is removed) and out of its change. Done by Sync, against the newest main.
-  discarded = new Set<string>();
+  // Back to the version of main this folder shows (a new note is removed); tracking takes it out of its change.
   async discard(repo: string, f: string) {
-    this.discarded.add(`${repo}/${f}`);
-    this.run(repo);
+    await this.put(repo, this.s.seen[repo], f);
+    await this.track(repo);
   }
 
   async statuses(repo: string, c: Change) {
@@ -485,6 +533,7 @@ export default class GitHubConnect extends Plugin {
   async sync(repo: string, say: (step: string, done?: number) => void, auto = false): Promise<string> {
     if (!this.token) throw new Error("sign in first");
     if (this.live?.repo === repo) await this.live.running; // a near-live round finishes first
+    await this.tracking[repo]?.catch(() => {}); // so does a tracking commit
     await this.app.workspace.getActiveViewOfType(MarkdownView)?.save(); // the editor's newest text is on disk
     if (this.busy.has(repo)) throw new Error("already syncing");
     this.busy.add(repo);
@@ -507,7 +556,7 @@ export default class GitHubConnect extends Plugin {
       if (!(await a.exists(`${repo}/.git`))) {
         delete this.s.seen[repo]; delete this.s.changes[repo]; // a new copy: changes on GitHub are found again
         if (await a.exists(repo)) {
-          try { return this.done(repo, await this.adopt(repo, onProgress, unfinished)); }
+          try { const m = await this.adopt(repo, onProgress, unfinished); await this.seeRule(repo); return this.done(repo, m); }
           catch (e) { await a.rmdir(`${repo}/.git`, true).catch(() => {}); throw e; } // undo only what we added
         }
         say("Downloading");
@@ -520,6 +569,7 @@ export default class GitHubConnect extends Plugin {
         // Empty repo: isomorphic-git would start on "master"; GitHub's default is "main".
         if (!(await git.resolveRef({ fs, dir, ref: "HEAD" }).catch(() => null)))
           await git.writeRef({ fs, dir, ref: "HEAD", value: "refs/heads/main", symbolic: true, force: true });
+        await this.seeRule(repo);
         return this.done(repo, "pulled");
       }
 
@@ -598,8 +648,73 @@ export default class GitHubConnect extends Plugin {
     }
   }
 
-  // Sync in a governed vault. Nothing goes to main: every edit here goes to one of your changes (a branch and
-  // its pull request), and main comes in for every note no change holds. The folder shows main + your changes.
+  // Right after a Pull or Link: a vault that needs approval is tracked from now on, not only after its first Sync.
+  async seeRule(repo: string) {
+    const head = await git.resolveRef({ fs: this.g.fs, dir: repo, ref: "HEAD" }).catch(() => null);
+    if (head && (await this.governed(repo, "main").catch(() => false))) this.s.seen[repo] = head;
+  }
+
+  // Edits here, committed to your local branches: no network, no button. A note a change holds goes to it, any
+  // other note to your own draft (made on the first edit). Nothing leaves this device here: Publish, Collaborate
+  // and the Sync of shared changes push. Skipped while conflicts wait to be fixed, so no markers get committed.
+  tracking: Record<string, Promise<number>> = {};
+  track(repo: string): Promise<number> {
+    return (this.tracking[repo] ??= this.trackNow(repo).finally(() => delete this.tracking[repo]));
+  }
+  async trackNow(repo: string) {
+    if (this.busy.has(repo) || this.s.merging[repo] || !this.s.seen[repo]) return 0;
+    this.busy.add(repo);
+    try {
+      const fs = this.g.fs, dir = repo, a = this.app.vault.adapter, author = this.author, me = this.s.login, B = this.s.seen[repo];
+      const list = (this.s.changes[repo] ??= []);
+      const blob = (c: string, f: string) => git.readBlob({ fs, dir, oid: c, filepath: f }).then((b) => b.oid, () => null);
+      const disk = async (f: string) => (await a.exists(`${repo}/${f}`))
+        ? (await git.hashBlob({ object: new Uint8Array(await a.readBinary(`${repo}/${f}`)) })).oid : null;
+      const holder = new Map<string, Change>(), edits = new Map<Change, string[]>(), loose: string[] = [];
+      for (const c of list) for (const f of c.files) holder.set(f, c);
+      for (const [f, c] of holder) if (c.tip && (await disk(f)) !== (await blob(c.tip, f))) edits.set(c, [...(edits.get(c) ?? []), f]);
+      for (const [f, h, w] of await git.statusMatrix({ fs, dir, ref: B }))
+        if (!holder.has(f) && (h ? w !== 1 : w !== 0)) loose.push(f);
+      let d: Change | undefined;
+      if (loose.length) {
+        d = list.find((c) => owns(c, me) && isDraft(c) && c.base && !c.hold?.length && !c.people?.length);
+        if (!d) list.push((d = { branch: `change/${me}/${stamp()}`, tip: "", base: B, files: [] }));
+        edits.set(d, [...(edits.get(d) ?? []), ...loose]);
+      }
+      let n = 0;
+      for (const [c, fl] of edits) {
+        // your draft behind the main shown here takes it first, as main plus its notes (only if main didn't touch
+        // them; if it did, the next Sync merges main in), so a note new to it is a change from that main
+        let follow = c === d && !!c.tip && c.base !== B;
+        if (follow) for (const f of c.files) if ((await blob(B, f)) !== (await blob(c.base, f))) { follow = false; break; }
+        const onMain = follow || !c.tip, files = [...new Set([...c.files, ...fl])], put: Record<string, string | null> = {};
+        for (const f of onMain ? files : fl) put[f] = await this.store(repo, f);
+        const oid = await git.commit({ fs, dir, author, tree: await treeWith(fs, dir, onMain ? B : c.tip, put),
+          parent: !c.tip ? [B] : follow ? [c.tip, B] : [c.tip], ref: `refs/heads/${c.branch}`,
+          message: `Obsidian: ${fl.length} file${fl.length > 1 ? "s" : ""} by ${author.name}` });
+        Object.assign(c, { tip: oid, files, base: onMain ? B : c.base });
+        n += fl.length;
+      }
+      if (!n) return 0;
+      // a change holds the notes its tip changed from its base (and shared ones); a draft only here with none goes
+      for (const c of [...list]) {
+        if (!c.base || !c.tip) continue;
+        const left: string[] = [];
+        for (const f of c.files) if (c.hold?.includes(f) || (await blob(c.tip, f)) !== (await blob(c.base, f))) left.push(f);
+        c.files = left;
+        if (!left.length && owns(c, me) && !c.pushed && !c.pr) list.splice(list.indexOf(c), 1);
+      }
+      await this.save();
+      this.changed(true);
+      return n;
+    } finally {
+      this.busy.delete(repo);
+    }
+  }
+
+  // Sync in a governed vault. Nothing goes to main: edits here go to your changes (committed here; drafts stay on
+  // this device until you publish them), main comes in for every note no change holds, and shared changes (the ones
+  // you work on together) go out and come in. The folder shows main + your changes.
   async syncChanges(repo: string, branch: string, say: (step: string, done?: number) => void, onProgress: (p: any) => void) {
     const g = this.g, fs = g.fs, dir = repo, a = this.app.vault.adapter, author = this.author, me = this.s.login;
     const list = (this.s.changes[repo] ??= []);
@@ -641,56 +756,61 @@ export default class GitHubConnect extends Plugin {
       // 1. Edits made here: a note a change holds against that change, any other note against B
       const holder = new Map<string, Change>();
       for (const c of list) for (const f of c.files) holder.set(f, c);
-      for (const k of this.discarded) if (k.startsWith(`${repo}/`)) { this.discarded.delete(k); await this.put(repo, M, k.slice(repo.length + 1)); }
       const edits = new Map<string, Change | undefined>(), baseOf = new Map<string, string | null>();
       for (const [f, c] of holder) if ((await disk(f)) !== (await blob(c.tip, f))) edits.set(f, c);
       for (const [f, h, w] of await git.statusMatrix({ fs, dir, ref: B }))
         if (!holder.has(f) && (h ? w !== 1 : w !== 0)) { edits.set(f, undefined); baseOf.set(f, await blob(B, f)); }
 
-      // 2. Changes GitHub merged or closed: notes untouched since go back to main, newer edits start a new change
+      // 2. Changes GitHub merged or closed: notes untouched since go back to main, newer edits (made here, or
+      //    committed here after the last push) start a new change
       const notes: string[] = [], news: string[] = [], reset = new Set<string>();
       for (const c of [...list]) {
         if (!c.pr || open.some((o) => o.headRefName === c.branch)) continue;
         const pr = await this.json(`/repos/${OWNER}/${repo}/pulls/${c.pr}`);
         list.splice(list.indexOf(c), 1);
         news.push(pr.merged ? `"${c.title}" is in main` : `"${c.title}" was closed, its notes are back to main's version`);
+        const had = c.pushed || c.tip; // what GitHub had
         for (const f of c.files) {
           holder.delete(f);
-          if (edits.has(f)) { edits.set(f, undefined); baseOf.set(f, await blob(c.tip, f)); } else reset.add(f);
+          if (edits.has(f) || (await blob(c.tip, f)) !== (await blob(had, f))) { edits.set(f, undefined); baseOf.set(f, await blob(had, f)); }
+          else reset.add(f);
         }
       }
 
       const own = new Set(edits.keys()); // edits made here, as opposed to main merged in below
 
-      // 3. Changes that moved on GitHub (your other device, an edit or a conflict fixed on github.com), and yours
-      //    this device doesn't know yet: their notes come here, merged with any edit made here.
+      // 3. Changes that moved on GitHub (a collaborator, your other device, a conflict fixed on github.com), and yours
+      //    this device doesn't know yet: their notes come here, merged with what is here (edited, or committed and
+      //    not pushed yet), and what is here beyond theirs is committed on top of theirs below.
+      const gone = new Map<Change, string[]>(); // notes leaving a change of yours for another one
       for (const o of open) {
         let c = list.find((x) => x.branch === o.headRefName);
         if (!c) list.push((c = { branch: o.headRefName, tip: "", base: B, files: [] }));
         const was = c.state;
         Object.assign(c, { pr: o.number, id: o.id, url: o.url, title: o.title, state: stateOf(o), people: o.assignees.nodes.map((x: any) => x.login) });
         if (c.state === "Changes requested" && was !== c.state) news.push(`"${c.title}": changes requested`);
-        if (o.headRefOid === c.tip) continue;
+        if (o.headRefOid === c.pushed) continue; // GitHub has what was last sent or downloaded
         say(`Downloading "${c.title}"`);
         await git.fetch({ ...g, dir, singleBranch: true, ref: c.branch, tags: false });
-        const T: string = o.headRefOid, files = [...new Set([...c.files, ...o.files.nodes.map((x: any) => x.path as string), ...(c.hold ?? [])])];
+        const T: string = o.headRefOid, R = c.pushed || B, files = [...new Set([...c.files, ...o.files.nodes.map((x: any) => x.path as string), ...(c.hold ?? [])])];
         for (const f of files) {
-          const base = await blob(c.tip || B, f), theirs = await blob(T, f), mine = edits.has(f) ? await disk(f) : base;
+          const base = await blob(R, f), theirs = await blob(T, f), mine = await disk(f), other = holder.get(f);
+          // ponytail: a note already in another change of yours (edited here, and in this one elsewhere) leaves it
+          if (other && other !== c && owns(other, me)) gone.set(other, [...(gone.get(other) ?? []), f]);
           holder.set(f, c);
-          if (edits.has(f)) edits.set(f, c);
-          if (theirs === base) continue;
-          if (mine === base) { await this.put(repo, T, f); edits.delete(f); }
-          else if (mine === theirs) edits.delete(f);
+          if (theirs === base || mine === theirs) continue;
+          if (mine === base) await this.put(repo, T, f);
           else if (!(await mergeIn(f, base, T))) conflicts.push(f);
         }
         c.base = await this.mergeBase(repo, branch, M, T).catch(() => ""); // "": unknown, GitHub merges it
-        c.tip = T; c.files = files;
+        c.tip = c.pushed = T; c.files = files;
+        for (const f of files) if ((await disk(f)) !== (await blob(T, f))) edits.set(f, c); else edits.delete(f);
       }
       if (conflicts.length) await stop("");
 
       // 3b. Notes moving to a new change (Move to a new change, Collaborate, unticked at Publish): they leave
       //     their change, which gets them back at its base version, and the new draft takes them as they are here.
-      const dest = new Map<string, Change>(), gone = new Map<Change, string[]>();
+      const dest = new Map<string, Change>();
       for (const mv of this.s.moves[repo] ?? []) {
         let d = list.find((x) => x.branch === mv.branch);
         for (const f of mv.files) {
@@ -746,9 +866,9 @@ export default class GitHubConnect extends Plugin {
         for (const f of loose) edits.set(f, d);
       }
 
-      // 6. Commit and push each change with edits. A change following main is main plus its notes,
-      //    any other is its branch plus the edits.
-      let sent = 0;
+      // 6. Commit each change with edits, here. A change following main is main plus its notes, any other is its
+      //    branch plus the edits.
+      let saved = 0;
       for (const c of list) {
         const mine = [...edits].filter(([, x]) => x === c).map(([f]) => f), n = mine.filter((f) => own.has(f)).length;
         const out = new Set(gone.get(c) ?? []); // notes moving to another change
@@ -764,13 +884,19 @@ export default class GitHubConnect extends Plugin {
             : out.size ? `Move ${out.size} note${out.size > 1 ? "s" : ""} to another change`
             : c.tip ? "Bring main into this change" : `Start a change with ${files.length} note${files.length > 1 ? "s" : ""}`,
         });
-        const r = await git.push({ ...g, dir, ref: c.branch, remoteRef: `refs/heads/${c.branch}` });
-        if (!r.ok) throw new Error(`GitHub refused the push: ${r.error ?? "unknown"}`);
         Object.assign(c, { tip: oid, files, base: onMain ? M : c.base });
-        sent += n;
+        saved += n;
       }
-      // a draft pull request for each pushed change without one (also retries one that failed before)
-      for (const c of list.filter((x) => x.tip && !x.pr)) {
+      // Shared changes (worked on together, or someone's you joined) go out. Your drafts stay on this device until
+      // you publish them, and a published change of yours goes out with Publish update.
+      let sent = 0;
+      for (const c of list) if (shared(c, me) && c.tip && c.tip !== c.pushed) {
+        say(`Sending "${c.title ?? "shared change"}"`);
+        await this.send(repo, c);
+        sent++;
+      }
+      // a draft pull request for each shared change pushed without one (also retries one that failed before)
+      for (const c of list.filter((x) => x.pushed && !x.pr && shared(x, me))) {
         const title = titleOf(c.files);
         const pr = await this.json(`/repos/${OWNER}/${repo}/pulls`, "POST",
           { title, head: c.branch, base: branch, draft: true, body: `Proposed in Obsidian by ${me}.` });
@@ -787,10 +913,9 @@ export default class GitHubConnect extends Plugin {
         c.files = left;
         if (left.length || !owns(c, me)) continue;
         list.splice(list.indexOf(c), 1);
-        if (c.pr) {
-          await this.json(`/repos/${OWNER}/${repo}/pulls/${c.pr}`, "PATCH", { state: "closed" });
-          await this.gh(`/repos/${OWNER}/${repo}/git/refs/heads/${c.branch}`, "DELETE");
-        }
+        if (!c.pr) continue; // a draft only here just goes
+        await this.json(`/repos/${OWNER}/${repo}/pulls/${c.pr}`, "PATCH", { state: "closed" });
+        await this.gh(`/repos/${OWNER}/${repo}/git/refs/heads/${c.branch}`, "DELETE");
         notes.push(`"${c.title}" closed, nothing left in it`);
       }
 
@@ -802,7 +927,8 @@ export default class GitHubConnect extends Plugin {
       this.s.seen[repo] = M;
       delete this.s.moves[repo];
       this.news[repo] = news;
-      return [sent ? `${sent} change${sent > 1 ? "s" : ""} sent; approval needed before main` : "up to date", ...news, ...notes].join(". ");
+      const head = [saved ? `${saved} change${saved > 1 ? "s" : ""} saved here` : "", sent ? `${sent} shared change${sent > 1 ? "s" : ""} sent` : ""];
+      return [head.filter(Boolean).join(", ") || "up to date", ...news, ...notes].join(". ");
     } finally {
       await this.save();
     }
@@ -853,24 +979,27 @@ export default class GitHubConnect extends Plugin {
       };
       for (let round = 1; ; round++) {
         await git.fetch({ ...g, dir, singleBranch: true, ref: c.branch, tags: false });
-        const T = await git.resolveRef({ fs, dir, ref: `refs/remotes/origin/${c.branch}` });
+        const T = await git.resolveRef({ fs, dir, ref: `refs/remotes/origin/${c.branch}` }), R = c.pushed || c.tip;
         const who = (await git.readCommit({ fs, dir, oid: T })).commit.author.name;
         const plan: { f: string; d: Doc; cur: string; next: string }[] = [], put: Record<string, string | null> = {};
         for (const f of c.files) {
-          const here = await read(f), base = await text(c.tip, f), theirs = await text(T, f);
+          // base: what GitHub had (commits made here since are in what is here; history kept as content, see below)
+          const here = await read(f), base = await text(R, f), theirs = await text(T, f);
           if (!here || base === null || theirs === null) continue; // ponytail: adds and deletes wait for the full Sync
           const [d, cur] = here;
           if (cur.includes("<<<<<<<")) return "conflict";
           const m = cur === base ? { text: theirs, clean: true } : theirs === base ? { text: cur, clean: true } : merge3(base, cur, theirs, who);
           if (!m.clean) { // the same word changed here and there: markers, then the conflict view
             await d.write(cur, m.text);
-            c.tip = T;
+            c.tip = c.pushed = T;
             this.s.merging[repo] = { theirs: "", files: [f] };
             return "conflict";
           }
           if (m.text !== theirs) put[f] = await git.writeBlob({ fs, dir, blob: new TextEncoder().encode(m.text) });
           plan.push({ f, d, cur, next: m.text });
         }
+        // ponytail: one commit on top of theirs; the small commits tracked here meanwhile are kept as content, not
+        // as history. Notes the round skips (added, deleted) are on disk, so tracking commits them again.
         let tip = T;
         if (Object.keys(put).length) {
           tip = await git.commit({ fs, dir, author, tree: await treeWith(fs, dir, T, put), parent: [T], ref: `refs/heads/${c.branch}`,
@@ -881,7 +1010,7 @@ export default class GitHubConnect extends Plugin {
             throw new Error(`GitHub refused the push 3 times: ${(r as any).error ?? "unknown"}`);
           }
         }
-        c.tip = tip;
+        c.tip = c.pushed = tip;
         let clean = true;
         for (const x of plan) if (x.next !== x.cur) {
           // typed meanwhile? applyText merges instead of overwriting; a closed note gets it on disk
@@ -985,6 +1114,8 @@ const hint = (m: string) =>
   /not accessible by integration/i.test(m) ? `${m}: the GitHub app needs the Pull requests permission (an org owner adds it)` : m;
 const isDraft = (c: Change) => !c.state || c.state === "Draft";
 const owns = (c: Change, login: string) => c.branch.startsWith(`change/${login}/`);
+// worked on together: shared from here, joined by someone, or someone else's you joined. These go out by themselves.
+const shared = (c: Change, login: string) => !!(c.hold?.length || c.people?.length || !owns(c, login));
 export const changeLink = (repo: string, branch: string, file: string) =>
   `obsidian://github-connect?repo=${encodeURIComponent(repo)}&change=${encodeURIComponent(branch)}&file=${encodeURIComponent(file)}`;
 export const ruleText = (p: any) => {
@@ -992,10 +1123,10 @@ export const ruleText = (p: any) => {
   return n ? `Needs ${n} approval${n > 1 ? "s" : ""}${p.require_code_owner_review ? " from code owners" : team}` : "Needs no approval";
 };
 // Near-live timing: 3 s after typing stops, at least every 10 s while it goes on, every 10 s when idle.
-// Automatic Sync of a vault that needs approval: 30 s after typing stops (if typed since the last Sync),
-// and at least every 5 min; never while a job runs, and not within 5 min of a failure (offline, GitHub down).
-export const autoDue = (now: number, typed: number, synced: number, failed: number, running: boolean) =>
-  !running && now - failed >= 300_000 && (now - synced >= 300_000 || (typed > synced && now - typed >= 30_000));
+// Automatic Sync of a vault that needs approval (main comes in, shared changes go out): every 5 min; never while
+// a job runs, and not within 5 min of a failure (offline, GitHub down). Edits are tracked locally meanwhile.
+export const autoDue = (now: number, synced: number, failed: number, running: boolean) =>
+  !running && now - failed >= 300_000 && now - synced >= 300_000;
 export const due = (now: number, typed: number, ran: number) =>
   typed > ran ? now - typed >= 3000 || now - ran >= 10_000 : now - ran >= 10_000;
 // The one replacement that turns a into b: common start and end kept, so a cursor outside it stays put.
@@ -1242,16 +1373,21 @@ class VaultsView extends ItemView {
         if (!here && !folder && !job) b.setCta();
         // governed vault: syncs by itself; green so it reads as a state, still a click syncs now
         if (auto) {
-          b.setTooltip("Syncs automatically. Click to sync now.");
+          b.setTooltip("Edits are saved to your drafts as you work, and main comes in by itself. Click to get main and send shared changes now.");
           b.buttonEl.style.cssText = "background:var(--color-green);color:var(--text-on-accent)";
         }
       });
       for (const c of p.s.changes[name] ?? []) {
         const n = c.files.length, conflict = c.state === "Conflicts with main", own = owns(c, p.s.login);
         const who = own ? (c.people?.length ? ` · with ${c.people.join(", ")}` : "") : ` · ${c.branch.split("/")[1]}'s change, you joined`;
-        const r = new Setting(el).setName(`↳ ${c.title ?? "Your change"}`)
-          .setDesc(`${c.state ?? "Not sent yet"} · ${n} note${n === 1 ? "" : "s"}${who}${isDraft(c) && own && !c.people?.length ? " · only you see it until you publish" : ""}`);
-        if (c.pr && isDraft(c) && !job) r.addButton((b) => b.setButtonText("Publish").setCta().onClick(() => new PublishModal(p, name, c).open()));
+        const here = !c.pushed && !c.pr; // a draft only on this device
+        const r = new Setting(el).setName(`↳ ${c.title ?? titleOf(c.files.length ? c.files : ["Your draft"])}`)
+          .setDesc(`${c.state ?? "Draft"} · ${n} note${n === 1 ? "" : "s"}${who}${here ? " · on this device only" : ""}`);
+        if (here) r.setTooltip("Not on GitHub yet: it stays on this device (your other devices don't see it) until you publish it.");
+        if (isDraft(c) && c.tip && !job) r.addButton((b) => b.setButtonText("Publish").setCta().onClick(() => new PublishModal(p, name, c).open()));
+        if (!isDraft(c) && own && !shared(c, p.s.login) && c.tip !== c.pushed && !job)
+          r.addButton((b) => b.setButtonText("Publish update").setCta().onClick(() =>
+            p.publishUpdate(name, c).then((m) => new Notice(`${name}: ${m}`), (e) => new Notice(`${name}: ${e.message}`, 15000))));
         if (c.pr) r.addButton((b) => b.setButtonText("Copy link").onClick(() =>
           navigator.clipboard.writeText(changeLink(name, c.branch, c.hold?.[0] ?? c.files[0] ?? "")).then(() => new Notice("Change link copied"))));
         if (!own && !job) r.addButton((b) => b.setButtonText("Leave").onClick(() => p.leave(name, c).catch((e) => new Notice(`${name}: ${e.message}`))));

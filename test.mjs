@@ -103,16 +103,13 @@ console.log("ok: conflict picker");
 }
 console.log("ok: merge3, change titles");
 
-{ // automatic Sync timing (vaults that need approval): 30 s after typing, every 5 min, 5 min back-off, never twice at once
+{ // automatic Sync timing (vaults that need approval): every 5 min, 5 min back-off, never twice at once
   const m = 60_000, t = 10 * 60 * m;
-  assert.equal(autoDue(t, 0, t - 5 * m, 0, false), true, "5 min since the last Sync");
-  assert.equal(autoDue(t, 0, t - 4 * m, 0, false), false);
-  assert.equal(autoDue(t, t - 31_000, t - m, 0, false), true, "30 s after typing stopped");
-  assert.equal(autoDue(t, t - 10_000, t - m, 0, false), false, "still typing");
-  assert.equal(autoDue(t, t - 2 * m, t - m, 0, false), false, "typed before the last Sync");
-  assert.equal(autoDue(t, t - 31_000, t - m, t - 4 * m, false), false, "failed 4 min ago");
-  assert.equal(autoDue(t, 0, t - 6 * m, t - 6 * m, false), true);
-  assert.equal(autoDue(t, t - 31_000, t - 6 * m, 0, true), false, "a job is running");
+  assert.equal(autoDue(t, t - 5 * m, 0, false), true, "5 min since the last Sync");
+  assert.equal(autoDue(t, t - 4 * m, 0, false), false);
+  assert.equal(autoDue(t, t - 6 * m, t - 4 * m, false), false, "failed 4 min ago");
+  assert.equal(autoDue(t, t - 6 * m, t - 6 * m, false), true);
+  assert.equal(autoDue(t, t - 6 * m, 0, true), false, "a job is running");
 }
 console.log("ok: automatic Sync timing");
 
@@ -415,70 +412,91 @@ try {
   assert.equal(dropVault("obsidian://open?file=a"), "obsidian://open?file=a");
   console.log("ok: vault-less link");
 
-  // ---- governed vault: Sync never touches main; edits go to changes (branch + draft PR) ----
+  // ---- governed vault: edits are tracked on a local draft branch as you work; nothing leaves before Publish ----
   const gov = bareOf("gov"), gsh = (cmd) => sh(`cd sg && ${cmd}`), main = () => sh(`git -C ${gov} rev-parse main`);
+  const onServer = (repo, b) => !!sh(`git -C ${bareOf(repo)} branch --list ${b}`);
+  const until = async (f, ms = 5000) => { const end = Date.now() + ms; while (!(await f())) { if (Date.now() > end) throw new Error("timed out"); await new Promise((r) => setTimeout(r, 10)); } };
   sh(`git init -q --bare -b main ${gov} && git -C ${gov} config http.receivepack true`);
   sh(`rm -rf sg && git init -q -b main sg && cd sg && git config user.email s@x && git config user.name bot && ` +
      `printf 'one\\ntwo\\nthree\\n' > n1.md && echo a > old.md && echo b > n2.md && mkdir -p sub && echo c > sub/deep.md && ` +
      `printf 'echo hi\\n' > run.sh && chmod +x run.sh && git add -A && git commit -qm c1 && git remote add origin ${gov} && git push -q origin main`);
   const devG = (name, login) => {
     const d = device(name, login), f = (x) => path.join(d.root, "gov", x);
+    d.p.trackDelay = 5;
     return { ...d, f, read: (x) => fs.readFileSync(f(x), "utf8"), write: (x, t) => fs.writeFileSync(f(x), t), sync: () => d.p.sync("gov", () => {}),
-      mine: () => d.p.s.changes.gov ?? [] };
+      mine: () => d.p.s.changes.gov ?? [], here: (b, x) => sh(`git -C ${path.join(d.root, "gov")} show ${b}:${x}`) };
   };
   const ann = devG("ann"), ben = devG("ben"), phone = devG("ann-phone", "ann");
   assert.equal(await ann.sync(), "pulled");
   assert.equal(await ben.sync(), "pulled");
   assert.equal(await ann.sync(), "up to date");
 
-  // Ann edits, adds, deletes: all of it goes to her draft change, main stays as it was
+  // Ann edits, adds (in a new folder), deletes: the file events commit it all to her local draft, no Sync, no button
   const m0 = main();
   fs.mkdirSync(ann.f("deep/er"), { recursive: true }); ann.write("deep/er/x.md", "x\n");
   ann.write("n1.md", "ONE\ntwo\nthree\n"); ann.write("new.md", "hi\n"); fs.unlinkSync(ann.f("old.md")); ann.write("run.sh", "echo ann\n");
-  assert.match(await ann.sync(), /^5 changes sent; approval needed before main$/);
-  assert.equal(main(), m0, "main untouched");
+  for (const x of ["deep/er/x.md", "n1.md", "new.md", "old.md", "run.sh", "deep/er"]) ann.p.touched(`gov/${x}`);
+  ann.p.touched("gov/.git/index"); ann.p.touched("elsewhere.md"); // git's own files and notes in no vault: ignored
+  await until(() => ann.mine()[0]?.files.length === 5 && !ann.p.tracking.gov);
   const [c1] = ann.mine();
   assert.match(c1.branch, /^change\/ann\/\d{12}-\w+$/);
-  assert.deepEqual(prs[0], { title: "x and 4 more", head: c1.branch, base: "main", draft: true, body: "Proposed in Obsidian by ann.",
-    repo: "gov", number: 1, node_id: "PR1", state: "open", merged: false, assignees: [] });
-  assert.equal(sh(`git -C ${gov} show ${c1.branch}:n1.md`), "ONE\ntwo\nthree");
-  assert.throws(() => sh(`git -C ${gov} show ${c1.branch}:old.md`), "deletion is in the change");
-  assert.match(sh(`git -C ${gov} ls-tree ${c1.branch} run.sh`), /^100755 /, "executable bit kept");
-  assert.equal(ann.read("new.md"), "hi\n", "her edits stay in her folder");
-  assert.equal(await ann.sync(), "up to date");
+  assert.deepEqual([c1.files, c1.pushed, c1.pr], [["deep/er/x.md", "n1.md", "new.md", "old.md", "run.sh"], undefined, undefined]);
+  assert.equal(ann.here(c1.branch, "n1.md"), "ONE\ntwo\nthree");
+  assert.throws(() => ann.here(c1.branch, "old.md"), "deletion is in the draft");
+  assert.match(sh(`git -C ${path.join(ann.root, "gov")} ls-tree ${c1.branch} run.sh`), /^100755 /, "executable bit kept");
+  assert.deepEqual([main(), onServer("gov", c1.branch), prs.length], [m0, false, 0], "nothing reached GitHub");
+  assert.equal(await ann.sync(), "up to date", "AutoSync gets main; her draft stays here");
+  assert.deepEqual([onServer("gov", c1.branch), prs.length], [false, 0]);
 
-  // Ben's edit is his own change; Ann's folder doesn't get it (not in main). His first pull request
-  // fails (the app lacks the permission): the branch is pushed, and the next Sync opens it.
+  // offline: GitHub can't be reached, an edit is tracked all the same
+  ann.write("sub/off.md", "offline\n");
+  globalThis.beforeGit = () => { throw new Error("offline"); };
+  await assert.rejects(ann.sync(), /offline/);
+  assert.equal(await ann.p.track("gov"), 1);
+  globalThis.beforeGit = undefined;
+  assert.equal(ann.here(c1.branch, "sub/off.md"), "offline");
+
+  // Ben publishes his edit: the push goes, the pull request fails (the app lacks the permission); publishing again
+  // opens it, ready for review (not a draft), with auto-merge on. His folder still shows his version.
   ben.write("n2.md", "ben\n");
-  const post = globalThis.github;
+  assert.equal(await ben.p.track("gov"), 1);
+  const bc = ben.mine()[0], post = globalThis.github;
   globalThis.github = async (o) => o.method === "POST" && o.url.endsWith("/pulls")
     ? { status: 403, json: { message: "Resource not accessible by integration" } } : post(o);
-  await assert.rejects(ben.sync(), /needs the Pull requests permission/);
+  await assert.rejects(ben.p.publish("gov", bc, "Ben's note", ""), /needs the Pull requests permission/);
   globalThis.github = post;
-  assert.equal(await ben.sync(), "up to date");
-  assert.equal(prs[1].head, ben.mine()[0].branch);
-  assert.equal(sh(`git -C ${gov} show ${prs[1].head}:n2.md`), "ben");
+  assert.equal(sh(`git -C ${gov} show ${bc.branch}:n2.md`), "ben", "the branch went out first");
+  assert.equal(prs.length, 0, "no draft pull request made for a change of his own on the way");
+  assert.match(await ben.p.publish("gov", bc, "Ben's note", ""), /sent for approval/);
+  assert.deepEqual([prs[0].head, !!prs[0].draft, prs[0].auto, bc.state], [bc.branch, false, true, "In review"]);
   await ann.sync();
-  assert.equal(ann.read("n2.md"), "b\n");
+  assert.equal(ann.read("n2.md"), "b\n", "not in main yet");
 
-  // a bot pushes to main: notes no change holds update; a note her draft holds gets main's edit merged in
+  // a bot pushes to main: notes no change holds update; her draft follows main (a merge, still only here)
   gsh(`printf 'one\\ntwo\\n3\\n' > n1.md && echo c2 > sub/deep.md && git commit -qam bot && git push -q origin main`);
   assert.equal(await ann.sync(), "up to date");
   assert.equal(ann.read("sub/deep.md"), "c2\n");
   assert.equal(ann.read("n1.md"), "ONE\ntwo\n3\n");
-  assert.equal(sh(`git -C ${gov} show ${c1.branch}:n1.md`), "ONE\ntwo\n3");
-  assert.equal(sh(`git -C ${gov} log -1 --format=%p ${c1.branch}`).split(" ").length, 2, "draft brought up to date with main by a merge");
-  assert.equal(sh(`git -C ${gov} diff --name-only main...${c1.branch}`), "deep/er/x.md\nn1.md\nnew.md\nold.md\nrun.sh", "PR shows only her notes");
+  assert.equal(ann.here(c1.branch, "n1.md"), "ONE\ntwo\n3");
+  assert.equal(sh(`git -C ${path.join(ann.root, "gov")} log -1 --format=%p ${c1.branch}`).split(" ").length, 2, "draft brought up to date with main by a merge");
+  assert.equal(onServer("gov", c1.branch), false);
 
   // an interrupted Sync (GitHub down after the download) must not take main's newer notes for edits here
   gsh(`echo c3 > sub/deep.md && git commit -qam bot2 && git push -q origin main`);
   fail.graphql = 1;
   await assert.rejects(ann.sync(), /Bad gateway/);
+  assert.equal(await ann.p.track("gov"), 0, "tracking takes nothing of main's for an edit");
   assert.match(await ann.sync(), /^up to date$/);
   assert.equal(ann.read("sub/deep.md"), "c3\n");
   assert.equal(ann.mine().length, 1, "no change proposing main's own update");
 
-  // her phone finds the change and shows its notes; edits there go to the same branch
+  // Ann publishes: her branch goes to GitHub with a ready pull request and auto-merge
+  assert.match(await ann.p.publish("gov", c1, "Ann's edits", "why not"), /sent for approval/);
+  const ap = prs.find((x) => x.head === c1.branch);
+  assert.deepEqual([!!ap.draft, ap.auto, ap.title, ap.body, c1.pushed], [false, true, "Ann's edits", "why not\n\nProposed in Obsidian by ann.", c1.tip]);
+  assert.equal(sh(`git -C ${gov} diff --name-only main...${c1.branch}`), "deep/er/x.md\nn1.md\nnew.md\nold.md\nrun.sh\nsub/off.md", "the PR shows only her notes");
+
+  // her phone finds the published change and shows its notes
   assert.equal(await phone.sync(), "pulled");
   assert.equal(await phone.sync(), "up to date");
   assert.equal(phone.read("n1.md"), "ONE\ntwo\n3\n");
@@ -486,46 +504,49 @@ try {
   assert.equal(phone.read("deep/er/x.md"), "x\n", "new folders made one level at a time");
   assert.equal(phone.mine()[0].branch, c1.branch);
   assert.equal(phone.mine()[0].base, sh(`git -C ${gov} merge-base main ${c1.branch}`), "base found in the shallow copy");
-  phone.write("new.md", "hi phone\n");
-  assert.match(await phone.sync(), /^1 change sent/);
 
-  // same line edited on the desktop before it synced: conflict view, then the fix goes on top of the phone's commit
-  const phoneTip = sh(`git -C ${gov} rev-parse ${c1.branch}`);
+  // an edit to a published note is committed here, and goes out with Publish update
   ann.write("new.md", "hi desk\n");
-  await assert.rejects(ann.sync(), /edited here and on GitHub: new.md/);
-  assert.match(ann.read("new.md"), /<<<<<<< Yours\nhi desk\n=======\nhi phone\n>>>>>>> GitHub/);
-  await assert.rejects(ann.sync(), /still has conflict markers/);
-  ann.write("new.md", "hi both\n");
-  assert.match(await ann.sync(), /^1 change sent/);
-  assert.equal(sh(`git -C ${gov} show ${c1.branch}:new.md`), "hi both");
-  assert.equal(sh(`git -C ${gov} log -1 --format=%P ${c1.branch}`), phoneTip);
+  assert.equal(await ann.p.track("gov"), 1);
+  assert.notEqual(c1.tip, c1.pushed);
+  assert.equal(sh(`git -C ${gov} show ${c1.branch}:new.md`), "hi", "not sent by itself");
+  assert.match(await ann.p.publishUpdate("gov", c1), /updated on GitHub/);
+  assert.equal(sh(`git -C ${gov} show ${c1.branch}:new.md`), "hi desk");
+  const deskTip = c1.tip;
 
-  // publish: ready for review + auto-merge; a later unrelated edit starts a second draft
-  assert.match(await ann.p.publish("gov", ann.mine()[0], "Ann's edits", "why not"), /sent for approval/);
-  assert.deepEqual([prs[0].draft, prs[0].auto, prs[0].title, prs[0].body], [false, true, "Ann's edits", "why not\n\nProposed in Obsidian by ann."]);
+  // the phone edited the same line meanwhile: its Publish update merges first, conflict view, then the fix goes on top
+  phone.write("new.md", "hi phone\n");
+  assert.equal(await phone.p.track("gov"), 1);
+  await assert.rejects(phone.p.publishUpdate("gov", phone.mine()[0]), /edited here and on GitHub: new.md/);
+  assert.match(phone.read("new.md"), /<<<<<<< Yours\nhi phone\n=======\nhi desk\n>>>>>>> GitHub/);
+  assert.equal(await phone.p.track("gov"), 0, "no conflict markers get committed");
+  await assert.rejects(phone.p.publishUpdate("gov", phone.mine()[0]), /still has conflict markers/);
+  phone.write("new.md", "hi both\n");
+  assert.match(await phone.p.publishUpdate("gov", phone.mine()[0]), /updated on GitHub/);
+  assert.equal(sh(`git -C ${gov} show ${c1.branch}:new.md`), "hi both");
+  assert.equal(sh(`git -C ${gov} log -1 --format=%P ${c1.branch}`), deskTip, "on top of the desktop's commit");
+
+  // a later unrelated edit starts a new draft here (the published change takes only its own notes)
   ann.write("sub/deep.md", "ann deep\n");
-  await ann.sync();
-  assert.deepEqual(ann.mine().map((c) => [c.title, c.state, c.files]), [["Ann's edits", "In review", ["deep/er/x.md", "n1.md", "new.md", "old.md", "run.sh"]], ["deep", "Draft", ["sub/deep.md"]]]);
+  assert.equal(await ann.p.track("gov"), 1);
+  assert.deepEqual(ann.mine().map((c) => [c.state, c.files]), [["In review", c1.files], [undefined, ["sub/deep.md"]]]);
 
   // approved and merged (squash) on GitHub: her folder shows main, the change is gone
-  gsh(`git fetch -q origin ${c1.branch} && git merge -q --squash FETCH_HEAD && git commit -qm "Ann's edits (#1)" && git push -q origin main`);
-  Object.assign(prs[0], { state: "closed", merged: true });
+  gsh(`git fetch -q origin ${c1.branch} && git merge -q --squash FETCH_HEAD && git commit -qm "Ann's edits (#2)" && git push -q origin main`);
+  Object.assign(ap, { state: "closed", merged: true });
   assert.match(await ann.sync(), /"Ann's edits" is in main/);
-  assert.deepEqual(ann.mine().map((c) => c.title), ["deep"]);
+  assert.deepEqual(ann.mine().map((c) => c.files), [["sub/deep.md"]]);
   assert.equal(sh(`git -C ${gov} show main:new.md`), "hi both");
-  assert.equal(ann.read("n1.md"), "ONE\ntwo\n3\n");
+  assert.equal(ann.read("new.md"), "hi both\n");
 
-  // discard: the note goes back to main's version and the now-empty change closes, its branch deleted
-  const c2 = ann.mine()[0].branch;
-  ann.p.discarded.add("gov/sub/deep.md");
-  assert.match(await ann.sync(), /"deep" closed, nothing left in it/);
+  // discard: the note goes back to main's version; the draft, now empty and never sent, is gone
+  await ann.p.discard("gov", "sub/deep.md");
   assert.equal(ann.read("sub/deep.md"), "c3\n");
-  assert.deepEqual([ann.mine().length, prs[2].state], [0, "closed"]);
-  assert.equal(sh(`git -C ${gov} branch --list ${c2}`), "");
+  assert.equal(ann.mine().length, 0);
   assert.equal(await ben.sync(), "up to date");
   assert.equal(ben.read("new.md"), "hi both\n", "main reached Ben");
   assert.equal(ben.read("n2.md"), "ben\n", "his own change still shows");
-  console.log("ok: governed vault: changes, main merges, interrupted sync, second device, conflict, publish, merge, discard");
+  console.log("ok: governed vault: tracked here as you work (file events, offline), publish, publish update, main into drafts, interrupted sync, second device, conflict, merge, discard");
 
   // ---- several notes per publish, sharing a change, near-live ----
   const team = bareOf("team");
@@ -534,7 +555,8 @@ try {
   const devT = (name, login) => {
     const d = device(name, login), f = (x) => path.join(d.root, "team", x);
     return { ...d, f, read: (x) => fs.readFileSync(f(x), "utf8"), write: (x, t) => fs.writeFileSync(f(x), t),
-      sync: () => d.p.sync("team", () => {}), list: () => d.p.s.changes.team ?? [], of: (x) => (d.p.s.changes.team ?? []).find((c) => c.files.includes(x)) };
+      sync: () => d.p.sync("team", () => {}), list: () => d.p.s.changes.team ?? [], of: (x) => (d.p.s.changes.team ?? []).find((c) => c.files.includes(x)),
+      here: (c, x) => sh(`git -C ${path.join(d.root, "team")} show ${c.branch}:${x}`) };
   };
   const tmain = (f) => sh(`git -C ${team} show main:${f}`), at = (c, f) => sh(`git -C ${team} show ${c.branch}:${f}`);
   const A2 = devT("ann-t", "ann"), B2 = devT("ben-t", "ben"), B3 = devT("ben-t2", "ben");
@@ -542,7 +564,7 @@ try {
 
   // move one note of a draft to a new change: the draft gives it back (main's version), the new change has it
   A2.write("n1.md", "ann one\n"); A2.write("n2.md", "ann two\n");
-  await A2.sync();
+  await A2.p.track("team");
   const d1 = A2.of("n1.md");
   assert.deepEqual(d1.files, ["n1.md", "n2.md"]);
   A2.p.move("team", ["n2.md"]);
@@ -550,31 +572,31 @@ try {
   const d2 = A2.of("n2.md");
   assert.notEqual(d2.branch, d1.branch);
   assert.deepEqual([d1.files, d2.files], [["n1.md"], ["n2.md"]]);
-  assert.equal(at(d1, "n2.md"), tmain("n2.md"), "left the old change");
-  assert.equal(at(d2, "n2.md"), "ann two");
+  assert.equal(A2.here(d1, "n2.md"), tmain("n2.md"), "left the old change");
+  assert.equal(A2.here(d2, "n2.md"), "ann two");
   assert.equal(A2.read("n2.md"), "ann two\n", "the note here is untouched");
-  assert.equal(prs.find((x) => x.head === d2.branch).draft, true);
+  assert.deepEqual([onServer("team", d1.branch), onServer("team", d2.branch), prs.some((x) => x.head === d2.branch)], [false, false, false], "drafts stay here");
   A2.write("sub/deep.md", "ann deep\n"); // a later edit goes to her first draft
-  await A2.sync();
+  await A2.p.track("team");
   assert.equal(A2.of("sub/deep.md"), d1);
 
   // publish with a note unticked: it moves to a new draft first; the window shows the approval rule
   assert.equal(await A2.p.approvalRule("team"), "Needs 1 approval from code owners");
   await A2.p.publish("team", d1, "Ann's batch", "", ["sub/deep.md"]);
   const p1 = prs.find((x) => x.head === d1.branch);
-  assert.deepEqual([p1.draft, d1.files], [false, ["n1.md"]]);
+  assert.deepEqual([!!p1.draft, d1.files], [false, ["n1.md"]]);
   assert.equal(at(d1, "sub/deep.md"), tmain("sub/deep.md"));
-  assert.equal(at(A2.of("sub/deep.md"), "sub/deep.md"), "ann deep");
-  assert.equal(A2.of("sub/deep.md").state, "Draft");
+  const d3 = A2.of("sub/deep.md");
+  assert.deepEqual([A2.here(d3, "sub/deep.md"), d3.state, onServer("team", d3.branch)], ["ann deep", undefined, false]);
 
-  // collaborate on an unchanged note: its own change (held while unchanged) and a link to it
+  // collaborate on an unchanged note: its own change, pushed at once with a draft pull request, and a link to it
   const link = A2.p.collaborate("team", "new.md"), q = Object.fromEntries(new URL(link).searchParams);
   assert.match(q.change, /^change\/ann\//);
   assert.equal(link, changeLink("team", q.change, "new.md"));
   await A2.sync();
   const shared = A2.of("new.md");
   assert.deepEqual([shared.branch, shared.hold, shared.files], [q.change, ["new.md"], ["new.md"]]);
-  assert.equal(sh(`git -C ${team} rev-parse ${q.change}^{tree}`), sh(`git -C ${team} rev-parse main^{tree}`), "no edit yet");
+  assert.equal(sh(`git -C ${team} rev-parse ${q.change}^{tree}`), sh(`git -C ${team} rev-parse main^{tree}`), "on GitHub, no edit yet");
   const sp = prs.find((x) => x.head === q.change);
   assert.ok(sp && sp.draft);
 
@@ -587,22 +609,28 @@ try {
   assert.deepEqual(sp.assignees, ["ben"]);
   assert.deepEqual(B2.p.opened, ["team/new.md"]);
   assert.deepEqual([joined.branch, joined.people], [q.change, ["ben"]]);
-  // his edit to the shared note goes to Ann's change; his other edit to a draft of his own
+  // he adds a commit on top of the shared change (it goes out by itself); his other edit is a draft of his own, here
   B2.write("new.md", "alpha beta\ngamma delta\n"); B2.write("n1.md", "ben one\n");
-  await B2.sync();
+  assert.equal(await B2.p.track("team"), 2);
+  assert.equal(B2.here(joined, "new.md"), "alpha beta\ngamma delta");
+  assert.match(await B2.sync(), /1 shared change sent/);
   assert.equal(at(joined, "new.md"), "alpha beta\ngamma delta");
+  assert.equal(sh(`git -C ${team} log -1 --format=%P ${q.change}`), shared.tip, "on top of Ann's commit");
   assert.match(B2.of("n1.md").branch, /^change\/ben\//);
+  assert.equal(onServer("team", B2.of("n1.md").branch), false);
   await A2.sync();
-  assert.equal(A2.read("new.md"), "alpha beta\ngamma delta\n");
+  assert.equal(A2.read("new.md"), "alpha beta\ngamma delta\n", "Ann gets it");
   assert.deepEqual(shared.people, ["ben"]);
-  // the change he joined follows him to his phone
+  // the change he joined follows him to his phone; his draft does not
   B3.p.names = ["team"];
   await B3.sync(); await B3.sync();
   assert.equal(B3.of("new.md").branch, q.change);
   assert.equal(B3.read("new.md"), "alpha beta\ngamma delta\n");
+  assert.equal(B3.of("n1.md"), undefined);
 
   // near-live: Ben's word comes into Ann's open editor next to what she is typing
   B2.write("new.md", "alpha BETA\ngamma delta\n");
+  assert.equal(await B2.p.track("team"), 1, "tracked here first; near-live sends it");
   assert.equal(await B2.p.liveSync("team", joined), "ok");
   const editor = { t: "alpha beta\ngamma DELTA\n", read() { return this.t; }, write(now, next) { const e = smallestEdit(now, next); this.t = this.t.slice(0, e.from) + e.text + this.t.slice(e.to); } };
   assert.equal(await A2.p.liveSync("team", shared, "new.md", editor), "ok");
@@ -650,7 +678,7 @@ try {
   assert.equal(B2.read("new.md"), tmain("new.md") + "\n");
   await B2.sync();
   assert.equal(B2.of("new.md"), undefined, "not picked up again");
-  console.log("ok: move notes to a new change, publish part of a draft, collaborate, join by link, joined change on a 2nd device, near-live merge + retry + conflict, leave");
+  console.log("ok: move notes to a new change, publish part of a draft, collaborate (pushed at once), join by link, commits on top, joined change on a 2nd device, near-live merge + retry + conflict, leave");
 
   // rollout: the ruleset goes on while an old plugin version has an edit committed here that GitHub refused
   const rr = bareOf("roll");
@@ -661,9 +689,11 @@ try {
   sh(`git -c user.name=rita -c user.email=r@x commit -qam "Obsidian: 1 file by rita"`, rdir);
   governedRepos.add("roll");
   const rmain = sh(`git -C ${rr} rev-parse main`);
-  assert.match(await R.p.sync("roll", () => {}), /^1 change sent/);
+  assert.match(await R.p.sync("roll", () => {}), /^1 change saved here$/);
   assert.equal(sh(`git -C ${rr} rev-parse main`), rmain, "main untouched");
-  assert.equal(sh(`git -C ${rr} show ${R.p.s.changes.roll[0].branch}:n2.md`), "rita", "the refused edit is in her change");
+  const rb = R.p.s.changes.roll[0].branch;
+  assert.equal(sh(`git -C ${rdir} show ${rb}:n2.md`), "rita", "the refused edit is in her draft");
+  assert.equal(onServer("roll", rb), false, "kept here until she publishes");
   console.log("ok: vault turned governed with a refused local commit");
 
   // automatic Sync: quiet in a vault that needs approval; never in one without the rule (there it writes to main)
@@ -676,20 +706,30 @@ try {
   await zed.p.autoStart(); // asks GitHub once: governed, so it syncs
   await settle(zed.p);
   assert.ok(zed.p.autoOn("gov") && !zed.p.errors.gov);
-  zed.write("n2.md", "zed\n");
-  zed.p.s.synced.gov = Date.now() - 60_000; zed.p.typedIn.gov = Date.now() - 31_000;
+  zed.write("n1.md", "ONE\ntwo\n3\nzed\n");
+  zed.p.touched("gov/n1.md");
+  await until(() => zed.mine()[0]?.tip && !zed.p.tracking.gov);
+  const zc = zed.mine()[0];
+  assert.equal(zed.here(zc.branch, "n1.md"), "ONE\ntwo\n3\nzed", "tracked by the file event");
+  // main moves under her draft: the automatic download brings it in, and the draft follows main (here only)
+  gsh(`git pull -q origin main && printf 'uno\\ntwo\\n3\\n' > n1.md && git commit -qam bot3 && git push -q origin main`);
+  zed.p.s.synced.gov = Date.now() - 6 * 60_000;
   zed.p.autoTick();
+  assert.equal(zed.p.jobs.size, 1, "due after 5 min");
   await settle(zed.p);
-  assert.equal(notes0(), n0, "automatic Sync shows no notice");
-  assert.equal(sh(`git -C ${gov} show ${zed.mine()[0].branch}:n2.md`), "zed", "the edit went to zed's draft");
+  assert.equal(zed.read("n1.md"), "uno\ntwo\n3\nzed\n");
+  assert.equal(zed.here(zc.branch, "n1.md"), "uno\ntwo\n3\nzed");
+  assert.equal(sh(`git -C ${path.join(zed.root, "gov")} log -1 --format=%p ${zc.branch}`).split(" ").length, 2, "merged main in");
+  assert.equal(notes0(), n0, "no notice from tracking or the automatic Sync");
+  assert.equal(onServer("gov", zc.branch), false, "a draft never goes out by itself");
   zed.p.autoTick();
   assert.equal(zed.p.jobs.size, 0, "not due again right away");
 
   const v1 = sh(`git -C ${bareOf("vault1")} rev-parse main`);
   A.write("n1.md", "not sent by itself\n");
-  A.p.s.synced.vault1 = Date.now() - 600_000; A.p.typedIn.vault1 = Date.now() - 31_000;
-  await A.p.autoStart(); A.p.autoTick();
-  assert.equal(A.p.jobs.size, 0, "a vault without the rule never syncs by itself");
+  A.p.s.synced.vault1 = Date.now() - 600_000;
+  await A.p.autoStart(); A.p.autoTick(); A.p.touched("vault1/n1.md");
+  assert.deepEqual([A.p.jobs.size, A.p.timers.vault1], [0, undefined], "a vault without the rule never syncs or tracks by itself");
   assert.equal(sh(`git -C ${bareOf("vault1")} rev-parse main`), v1);
 
   const yan = devG("yan"); // the rule is removed later: an automatic Sync stops, main untouched
@@ -702,7 +742,7 @@ try {
   assert.equal(main(), gm, "an automatic Sync never writes to main");
   assert.ok(!yan.p.autoOn("gov"));
   governedRepos.add("gov");
-  console.log("ok: automatic Sync: quiet in a governed vault, never in others, stops when the rule goes");
+  console.log("ok: automatic Sync: quiet in a governed vault, drafts stay here, never in others, stops when the rule goes");
 } finally {
   server.close();
   fs.rmSync(tmp, { recursive: true, force: true });

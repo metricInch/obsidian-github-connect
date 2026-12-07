@@ -46,12 +46,14 @@ Draft ──Publish──▶ In review ──approved──▶ Merged (in main)
 ## What each person does
 
 ### Author: edit and publish
-1. Edit, add or delete notes as today, then press **Sync**. In a governed vault, Sync never sends anything to `main`.
-   Your edits go to your open Draft (made the first time you Sync an edit) and are pushed to its branch.
-   That backs them up, and your other devices pick them up.
-2. The vault row in the panel shows `3 notes in your change · Publish`.
+1. Edit, add, delete or rename notes as usual. No button: a few seconds after you stop, the plugin commits them to
+   your draft, a branch `change/<you>/…` on this device (offline too). Nothing goes to GitHub yet.
+2. The panel shows the draft under the vault: `Draft · 3 notes · on this device only · Publish`. Your other devices
+   don't see it: a draft stays on the device that made it until you publish it.
 3. **Publish** opens a short form: title (filled in from the note names), an optional "why", and the file list
-   marked Added / Edited / Deleted. Confirm, and the change goes to In review.
+   marked Added / Edited / Deleted. Confirm: the branch is pushed, its pull request opens ready for review with
+   auto-merge on, and the change goes to In review. Edits to its notes after that are tracked in it and go out
+   with **Publish update**; other edits start a new draft.
 4. When it is approved, it merges by itself, and the next Sync says `"<title>" is in main, approved by <name>`.
    If changes are requested instead, Sync shows the comment, the change goes back to Draft, and you fix it and Publish again.
 
@@ -69,7 +71,8 @@ Deleting a note in a governed vault only *proposes* deleting it. Everyone else s
 
 ### Collaborate on a note
 1. Right-click a note → **Collaborate on this note**. The note gets a change of its own (moved out of your draft if
-   it was there; an unchanged note is held in it anyway), and the change link is copied:
+   it was there; an unchanged note is held in it anyway). That change is pushed at once with a draft pull request, so
+   everyone with access to the vault can see it, and the change link is copied:
    `obsidian://github-connect?repo=<repo>&change=<branch>&file=<path>`. **Copy change link** copies it again later.
 2. Send the link anywhere (Slack, email, a comment). The link **only points to the change. It does not give access.**
    The plugin refuses links whose branch is not a `change/` branch, whose path has `..`, or whose repo is not in
@@ -77,7 +80,9 @@ Deleting a note in a governed vault only *proposes* deleting it. Everyone else s
 3. A colleague clicks the link. Obsidian opens, the plugin pulls the vault if it isn't on that device, adds them as an
    **assignee** of the change's pull request (that is the record of who joined, so the change follows them to their
    other devices), Syncs and opens the note. Without write access the join stops with a message.
-4. Everyone edits. Edits to the shared note go to that change, never to the joiner's own draft. Their other edits go to their own draft.
+4. Everyone edits. Edits to the shared note are committed on top of the shared branch, never to the joiner's own draft,
+   and go out by themselves: near-live while the note is open, otherwise with the next Sync (every 5 minutes). Their
+   other edits go to their own draft, which stays on their device until they publish it.
 5. Any collaborator can **Publish**. **Leave this change** (people who joined, not the owner, who has Discard) sends your
    last edits, removes you as assignee, and puts the note back to `main`'s version on your device.
 
@@ -119,17 +124,23 @@ GitHub enforces these rules too:
 A vault folder has one working copy. It shows `main`, plus the notes of each open change you are in, in that change's version.
 Local `main` only ever moves forward to GitHub's `main`; the plugin never commits to it.
 
-1. Fetch `main`, and the branch of every open change you are in: yours (`change/<you>/*`, which also follow you
-   between devices) and the ones you joined.
-2. Send each local edit to a change. A note held by an open change goes to that change. Any other edit goes to your personal Draft.
-   One note is in at most one open change per person.
-3. Commit each change's edits on top of its branch. The commit is built from git trees, so the working copy stays as described above.
-   If the branch moved (a collaborator, another device, a GitHub web edit), merge the two versions.
+**Tracking (local, no network).** A file event (create, modify, delete, rename) in the vault's folder commits the
+edits 3 s after the last one: a note held by an open change goes to that change, any other edit to your own draft.
+One note is in at most one open change per person. Commits are built from git trees, so the working copy stays as
+described above. Tracking pauses while conflicts wait to be fixed, so no markers get committed.
+
+**Sync (automatic, or the AutoSync button).**
+1. Fetch `main`, and the branch of every open change on GitHub you are in: yours (`change/<you>/*`, which also
+   follow you between devices) and the ones you joined. A draft not published yet is only here.
+2. Commit any edit not tracked yet, the same way.
+3. If a change's branch moved on GitHub (a collaborator, another device, a GitHub web edit), merge its notes with
+   what is here (edited, or committed here and not pushed yet); what is here beyond theirs is committed on top of theirs.
    If `main` changed a note held by a **draft**, merge `main` into the draft (a merge commit, so the pull request shows only
    the change's own notes). Conflicts open the existing conflict view.
    A **published** change is left alone: a push would cancel its approvals. GitHub merges it with `main` at the end;
    if that conflicts, the panel shows **Fix on GitHub**, which opens GitHub's Resolve conflicts page.
-4. Push the change branches. The first push of a change opens its draft PR.
+4. Push the shared changes (shared from here, joined by someone, or someone else's you joined), opening a draft PR
+   for a new one. Your drafts are pushed only by **Publish**, and a published change of yours by **Publish update**.
 5. Move local `main` forward to GitHub's `main`. Write `main`'s new version of every note that no open change holds.
 6. Read each change's PR:
    - merged: drop its notes from the overlay (they are `main` now);
@@ -148,11 +159,12 @@ Right-click menu on a note in a governed vault: **Collaborate on this note**, **
 The folder knows which `main` it shows, and that only moves after `main`'s notes are written. So a Sync that stops halfway
 can't mistake `main`'s newer notes for edits made here. That is what happened in the two November rollbacks.
 
-**Automatic Sync (0.7.0-rc.2).** A governed vault syncs by itself:
-- when Obsidian starts (the plugin asks GitHub once per vault whether it has the rule);
+**Automatic Sync (0.7.0-rc.4).** A governed vault syncs by itself (main in, shared changes out, never a draft):
+- when Obsidian starts (the plugin asks GitHub once per vault whether it has the rule; a vault pulled later is
+  checked right after its Pull);
 - every 5 minutes;
-- 30 s after typing stops in one of its notes;
 - on return to the foreground, if the last Sync was over 5 minutes ago.
+Edits don't wait for it: tracking commits them locally as you work.
 
 These automatic runs are quiet, and after a failure they wait 5 minutes before trying again. A vault without the rule is
 never synced automatically, because there a Sync writes to `main`. If the rule is removed, the next automatic run
